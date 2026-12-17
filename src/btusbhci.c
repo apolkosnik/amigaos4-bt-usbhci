@@ -1,0 +1,807 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/*
+ * btusbhci.usbfd - USB Bluetooth HCI transport for bt2 (bluetooth2.device)
+ * on the native AmigaOS 4.1 USB stack.
+ *
+ * An interface function driver for Bluetooth HCI interfaces (class E0,
+ * subclass 01, protocol 01) as the Bluetooth Core specification's USB
+ * transport layer describes them:
+ *   - HCI commands go to the device as class requests on endpoint 0;
+ *   - HCI events come from the interrupt IN endpoint;
+ *   - ACL data goes out on the bulk OUT and comes in on the bulk IN
+ *     endpoint of the same interface.
+ * SCO (the isochronous second interface) is not supported.
+ *
+ * Each transport call does one USB transfer and waits for it, for at most
+ * HCI_POLL_US. Nothing is lost by not polling: the controller holds events
+ * and ACL data until the host asks. bluetooth2.device puts the chunks
+ * (one USB packet each) back together into HCI packets.
+ *
+ * Once the controller answers HCI Reset, the driver registers it with
+ * bluetooth2.device and serves the stack's requests on its own task until
+ * the device goes away.
+ */
+#define __NOLIBBASE__
+#define __NOGLOBALIFACE__
+#include <stddef.h>
+#include <stdarg.h>
+#include <exec/exec.h>
+#include <exec/resident.h>
+#include <exec/interfaces.h>
+#include <exec/libraries.h>
+#include <dos/dos.h>
+#include <devices/timer.h>
+#include <usb/usb.h>
+#include <usb/system.h>
+#include <proto/exec.h>
+#include <proto/dos.h>
+#include <proto/utility.h>
+#include <proto/usbsys.h>
+#include <interfaces/bluetooth2.h>
+#include <interfaces/bluetooth2audio.h>
+
+#define LIBNAME  "btusbhci.usbfd"
+#define VERSION  0
+#define REVISION 1
+#define VSTRING  "btusbhci.usbfd 0.1 (17.12.2026)\r\n"
+
+static const char __attribute__((used)) vtag[] = "$VER: btusbhci.usbfd 0.1 (17.12.2026)";
+
+#ifndef BTUSB_DEBUG
+#define BTUSB_DEBUG 0
+#endif
+#define LOGFILE "RAM:btusbhci.log"
+#define LOG(...) logf(__VA_ARGS__)
+#define DBG(...) do { if (BTUSB_DEBUG) LOG(__VA_ARGS__); } while (0)
+
+/* Entry point if someone runs the file: do nothing. */
+int32 _start(void)
+{
+	return RETURN_FAIL;
+}
+
+struct ExecIFace *IExec;
+static struct DOSIFace *IDOS;
+static struct UtilityIFace *IUtility;
+
+/* Log a line to the serial debug output and, as the kernel's debug
+   buffer is not always readable, to LOGFILE too. */
+static void VARARGS68K logf(const char *fmt, ...)
+{
+	char line[256];
+	va_list ap;
+	BPTR fh;
+
+	if (!IUtility)
+		return;
+	va_startlinear(ap, fmt);
+	IUtility->VSNPrintf(line, sizeof(line), fmt, va_getlinearva(ap, APTR));
+	va_end(ap);
+	IExec->DebugPrintF("btusbhci: %s", line);
+	if (!IDOS)
+		return;
+	fh = IDOS->Open(LOGFILE, MODE_READWRITE);
+	if (!fh)
+		return;
+	IDOS->ChangeFilePosition(fh, 0, OFFSET_END);
+	IDOS->FPuts(fh, line);
+	IDOS->Close(fh);
+}
+
+struct BtBase {
+	struct Library lib;
+	BPTR seglist;
+};
+
+#define HCI_POLL_US	1500000		/* one read waits this long at most */
+#define HCI_WRITE_US	5000000		/* a command or ACL write */
+#define HCI_CMD_MAX	(3 + 255)
+#define ACL_OUT_MAX	(4 + 1021)
+
+
+#define PROBE_HAS(p, f) \
+	((p)->Message.mn_Length >= offsetof(struct BTControllerProbe, f) + sizeof((p)->f))
+
+/* the transport's own state, the Context of the bt2 transport calls */
+struct hci {
+	struct USBSysIFace *IUSBSys;
+	struct IORequest *usbreq;	/* the stack's request (control transfers) */
+	struct USBIOReq *io;		/* reads and writes */
+	struct TimeRequest *tr;
+	struct MsgPort *noteport;	/* detach notes */
+	uint32 usbsig, timersig, notesig;
+	struct UsbInterface *ifc;
+	struct UsbEndPoint *ep0, *ep_evt, *ep_in, *ep_out;
+	uint8 ifnum, evt_addr, in_addr, out_addr;
+	uint16 evt_max, in_max;
+	uint8 cmd_rtype;		/* 0x20 (device) or 0x21 (interface) */
+	uint8 gone;			/* detached */
+	uint8 *evt_buf, *acl_buf, *cmd_buf, *out_buf;
+	uint32 n_cmd, n_evt, n_aclout, n_aclin, n_timeout, n_err;
+};
+
+/* ---- USB transfers ---- */
+
+static void note_poll(struct hci *h)
+{
+	struct Message *m;
+
+	while ((m = IExec->GetMsg(h->noteport))) {
+		uint16 type = ((struct USBNotifyMsg *)m)->Type;
+
+		if (type == USBNM_TYPE_INTERFACEDETACH || type == USBNM_TYPE_FUNCTIONDETACH)
+			h->gone = 1;
+		IExec->ReplyMsg(m);
+	}
+}
+
+/* One transfer on a non-control endpoint, waited for at most us
+   microseconds. Returns 0, USBERR_TIMEOUT, USBERR_DETACHED or the stack's
+   error; *actual gets the byte count. */
+static int32 xfer(struct hci *h, struct UsbEndPoint *ep, uint16 cmd, APTR buf, uint32 len,
+    uint32 us, uint32 *actual)
+{
+	struct USBIOReq *io = h->io;
+	int32 err;
+	int done = 0, timed_out = 0;
+
+	*actual = 0;
+	if (h->gone)
+		return USBERR_DETACHED;
+
+	io->io_Command = cmd;
+	io->io_EndPoint = ep;
+	io->io_Data = buf;
+	io->io_Length = len;
+	io->io_SetupData = NULL;
+	io->io_SetupLength = 0;
+	io->io_Actual = 0;
+	io->io_TimeOut = 0;	/* our own timer limits the wait */
+	io->io_UsbFlags = 0;
+	IExec->SetSignal(0, h->timersig);
+	IExec->SendIO((struct IORequest *)io);
+
+	h->tr->Request.io_Command = TR_ADDREQUEST;
+	h->tr->Time.Seconds = us / 1000000;
+	h->tr->Time.Microseconds = us % 1000000;
+	IExec->SendIO((struct IORequest *)h->tr);
+
+	while (!done) {
+		IExec->Wait(h->usbsig | h->timersig | h->notesig);
+		if (IExec->CheckIO((struct IORequest *)io)) {
+			done = 1;
+			break;
+		}
+		note_poll(h);
+		if (h->gone || IExec->CheckIO((struct IORequest *)h->tr)) {
+			timed_out = !h->gone;
+			IExec->AbortIO((struct IORequest *)io);
+			done = 1;
+		}
+	}
+	IExec->WaitIO((struct IORequest *)io);
+	if (!IExec->CheckIO((struct IORequest *)h->tr))
+		IExec->AbortIO((struct IORequest *)h->tr);
+	IExec->WaitIO((struct IORequest *)h->tr);
+
+	*actual = io->io_Actual;
+	err = io->io_Error;
+	if (h->gone)
+		return USBERR_DETACHED;
+	if (timed_out && !*actual)
+		return USBERR_TIMEOUT;
+	if (err == USBERR_STALL) {
+		LOG("%s endpoint stalled, clearing\n", cmd == CMD_READ ? "IN" : "OUT");
+		h->IUSBSys->USBEPDestall(h->usbreq, ep);
+	}
+	if (timed_out)
+		return 0;	/* aborted after part of it came in: use that part */
+	return err;
+}
+
+/* ---- the bt2 transport ---- */
+
+static int32_t hci_start_command(void *context, const uint8_t *command, uint32_t length)
+{
+	struct hci *h = context;
+	int32 err;
+	uint32 i;
+
+	if (h->gone)
+		return USBERR_DETACHED;
+	if (!command || length < 3 || length > HCI_CMD_MAX)
+		return USBERR_BADARGS;
+	for (i = 0; i < length; i++)
+		h->cmd_buf[i] = command[i];
+	note_poll(h);
+
+	err = h->IUSBSys->USBEPControlXfer(h->usbreq, h->ep0, 0 /* bRequest */,
+	    h->cmd_rtype, 0, h->cmd_rtype == 0x21 ? h->ifnum : 0, h->cmd_buf, length, TAG_DONE);
+	if (err == USBERR_STALL) {
+		/* some controllers want the interface as the recipient */
+		uint8 other = h->cmd_rtype == 0x20 ? 0x21 : 0x20;
+
+		err = h->IUSBSys->USBEPControlXfer(h->usbreq, h->ep0, 0, other, 0,
+		    other == 0x21 ? h->ifnum : 0, h->cmd_buf, length, TAG_DONE);
+		if (!err) {
+			LOG("HCI commands go to the %s\n", other == 0x21 ? "interface" : "device");
+			h->cmd_rtype = other;
+		}
+	}
+	h->n_cmd++;
+	if (err) {
+		h->n_err++;
+		DBG("command %04lx failed, error %ld\n",
+		    (uint32)(command[0] | (command[1] << 8)), err);
+	}
+	return err;
+}
+
+static int32_t hci_read_event_chunk(void *context, const uint8_t **data, uint32_t *length)
+{
+	struct hci *h = context;
+	uint32 actual;
+	int32 err;
+
+	*data = h->evt_buf;
+	*length = 0;
+	err = xfer(h, h->ep_evt, CMD_READ, h->evt_buf, h->evt_max, HCI_POLL_US, &actual);
+	if (err == USBERR_TIMEOUT || (!err && !actual)) {
+		h->n_timeout++;
+		return BT_HCI_TRANSPORT_TIMEOUT;
+	}
+	if (err) {
+		h->n_err++;
+		return err;
+	}
+	*length = actual;
+	h->n_evt++;
+	return 0;
+}
+
+static int32_t hci_write_acl(void *context, const uint8_t *packet, uint32_t length)
+{
+	struct hci *h = context;
+	uint32 actual, i;
+	int32 err;
+
+	if (!h->ep_out)
+		return USBERR_NOENDPOINT;
+	if (!packet || length < 4 || length > ACL_OUT_MAX)
+		return USBERR_BADARGS;
+	for (i = 0; i < length; i++)
+		h->out_buf[i] = packet[i];
+	err = xfer(h, h->ep_out, CMD_WRITE, h->out_buf, length, HCI_WRITE_US, &actual);
+	if (!err && actual != length)
+		err = USBERR_BADLENGTH;
+	if (err)
+		h->n_err++;
+	else
+		h->n_aclout++;
+	return err;
+}
+
+static int32_t hci_read_acl_chunk(void *context, const uint8_t **data, uint32_t *length)
+{
+	struct hci *h = context;
+	uint32 actual;
+	int32 err;
+
+	*data = h->acl_buf;
+	*length = 0;
+	if (!h->ep_in)
+		return USBERR_NOENDPOINT;
+	err = xfer(h, h->ep_in, CMD_READ, h->acl_buf, h->in_max, HCI_POLL_US, &actual);
+	if (err == USBERR_TIMEOUT || (!err && !actual)) {
+		h->n_timeout++;
+		return BT_HCI_TRANSPORT_TIMEOUT;
+	}
+	if (err) {
+		h->n_err++;
+		return err;
+	}
+	*length = actual;
+	h->n_aclin++;
+	return 0;
+}
+
+/* ---- serving bluetooth2.device ---- */
+
+static enum BTHCIResult serve(struct Bluetooth2IFace *bt2, struct Bluetooth2AudioIFace *audio,
+    const struct BTACLTransport *t, struct BTControllerProbe *p)
+{
+	const struct BTHCITransport *hci = &t->HCI;
+
+	if (PROBE_HAS(p, SCO) && p->SCO)
+		return BT_HCI_UNSUPPORTED;	/* not registered for SCO */
+	if (PROBE_HAS(p, Share) && p->Share)
+		return bt2->fileshare_Serve(t, p->Share, p->Error);
+	if (PROBE_HAS(p, HID) && p->HID) {
+		if (p->HID->Seconds)
+			return bt2->hid_Monitor(t, p->HID, p->Error);
+		return bt2->hidinput_Connect(t, (struct BTHIDInput *)p->HID, p->Error);
+	}
+	if (PROBE_HAS(p, AudioRoute) && p->AudioRoute)
+		return audio ? audio->Play(t, p->AudioRoute, p->Error) : BT_HCI_UNSUPPORTED;
+	if (PROBE_HAS(p, PCM) && p->PCM)
+		return bt2->pcm_Play(t, p->PCM, p->Error);
+	if (PROBE_HAS(p, Audio) && p->Audio)
+		return bt2->a2dp_Play(t, p->Audio, p->Error);
+	if (PROBE_HAS(p, LE) && p->LE)
+		return bt2->le_Run(hci, p->LE, p->Error);
+	if (PROBE_HAS(p, ObjectPush) && p->ObjectPush)
+		return bt2->objectpush_Push(t, p->ObjectPush, p->Error);
+	if (PROBE_HAS(p, SerialCapture) && p->SerialCapture)
+		return bt2->serialcapture_Receive(t, p->SerialCapture, p->Error);
+	if (PROBE_HAS(p, SerialFile) && p->SerialFile)
+		return bt2->serialfile_Send(t, p->SerialFile, p->Error);
+	if (PROBE_HAS(p, Serial) && p->Serial)
+		return bt2->serial_Exchange(t, p->Serial, p->Error);
+	if (PROBE_HAS(p, RFCOMM) && p->RFCOMM)
+		return bt2->rfcomm_Test(t, p->RFCOMM, p->Error);
+	if (PROBE_HAS(p, Services) && p->Services)
+		return bt2->sdp_Browse(t, p->Services, p->Error);
+	if (PROBE_HAS(p, EchoAddress) && p->EchoAddress)
+		return bt2->l2cap_Echo(t, p->EchoAddress, p->Error);
+	if (PROBE_HAS(p, Visibility) && p->Visibility)
+		return bt2->visibility_RunVisible(hci, p->Visibility, p->Error);
+	if (PROBE_HAS(p, RemoteName) && p->RemoteName)
+		return bt2->names_ReadRemoteName(hci, p->RemoteName, p->Error);
+	if (PROBE_HAS(p, Bond) && p->Bond)
+		return bt2->bonding_Bond(hci, p->Bond, p->Error);
+	if (PROBE_HAS(p, Pair) && p->Pair)
+		return bt2->pairing_Pair(hci, p->Pair, p->Error);
+	if (PROBE_HAS(p, Inquiry) && p->Inquiry)
+		return bt2->Inquiry(hci, p->Inquiry, p->Error);
+	if (p->Info)
+		return bt2->ReadControllerInfo(hci, p->Info, p->Error);
+	return BT_HCI_UNSUPPORTED;
+}
+
+static void controller_loop(struct hci *h, struct Bluetooth2IFace *bt2,
+    struct Bluetooth2AudioIFace *audio, const struct BTACLTransport *t, struct MsgPort *requests)
+{
+	uint32 reqsig = 1UL << requests->mp_SigBit;
+	struct BTControllerProbe *p;
+
+	while (!h->gone) {
+		p = (struct BTControllerProbe *)IExec->GetMsg(requests);
+		if (!p) {
+			uint32 got = IExec->Wait(reqsig | h->notesig | SIGBREAKF_CTRL_C);
+
+			note_poll(h);
+			if (got & SIGBREAKF_CTRL_C)
+				break;
+			continue;
+		}
+		if (!PROBE_HAS(p, Result)) {
+			IExec->ReplyMsg(&p->Message);
+			continue;
+		}
+		if (!PROBE_HAS(p, Inquiry) || !p->Error) {
+			p->Result = BT_HCI_INVALID_ARGUMENT;
+			IExec->ReplyMsg(&p->Message);
+			continue;
+		}
+		/* every request starts from a freshly reset controller */
+		p->Result = bt2->ResetController(&t->HCI, p->Error);
+		if (p->Result == BT_HCI_OK)
+			p->Result = serve(bt2, audio, t, p);
+		if (p->Result != BT_HCI_OK)
+			DBG("request failed: result %ld, HCI %04lx status %02lx, transport %ld\n",
+			    (int32)p->Result, (uint32)p->Error->Opcode, (uint32)p->Error->Status,
+			    p->Error->TransportError);
+		IExec->ReplyMsg(&p->Message);
+	}
+	/* answer whatever is still queued */
+	while ((p = (struct BTControllerProbe *)IExec->GetMsg(requests))) {
+		if (PROBE_HAS(p, Result))
+			p->Result = BT_HCI_NO_CONTROLLER;
+		IExec->ReplyMsg(&p->Message);
+	}
+}
+
+/* Find the interrupt IN and bulk endpoints of our interface (alternate
+   setting 0) in the configuration. */
+static BOOL find_endpoints(struct hci *h)
+{
+	struct USBSysIFace *IUSBSys = h->IUSBSys;
+	struct USBBusDscHead *cfg, *d;
+	int cur_if = -1, cur_alt = -1;
+
+	cfg = IUSBSys->USBIntGetConfiguration(h->usbreq, h->ifc, TAG_DONE);
+	if (!cfg)
+		return FALSE;
+	for (d = cfg; d; d = IUSBSys->USBNextDescriptor(d)) {
+		if (d->dh_Type == USBDESC_INTERFACE) {
+			struct USBBusIntDsc *id = (struct USBBusIntDsc *)d;
+
+			cur_if = id->id_InterfaceID;
+			cur_alt = id->id_AltSetting;
+		} else if (d->dh_Type == USBDESC_ENDPOINT && cur_if == h->ifnum && cur_alt == 0) {
+			struct USBBusEPDsc *e = (struct USBBusEPDsc *)d;
+			uint8 type = e->ed_Attributes & 3;
+			uint16 max = LE_WORD(e->ed_MaxPacketSize) & 0x7ff;
+
+			if (type == USBEPTT_INTERRUPT && (e->ed_Address & USBEPADR_DIR_IN) && !h->evt_addr) {
+				h->evt_addr = e->ed_Address;
+				h->evt_max = max;
+			} else if (type == USBEPTT_BULK && (e->ed_Address & USBEPADR_DIR_IN) && !h->in_addr) {
+				h->in_addr = e->ed_Address;
+				h->in_max = max;
+			} else if (type == USBEPTT_BULK && !(e->ed_Address & USBEPADR_DIR_IN) && !h->out_addr) {
+				h->out_addr = e->ed_Address;
+			}
+		}
+	}
+	IUSBSys->USBFreeDescriptors(cfg);
+	return h->evt_addr != 0;
+}
+
+static void run(struct USBFDStartupMsg *msg, struct USBSysIFace *IUSBSys, uint8 ifnum)
+{
+	struct hci hc, *h = &hc;
+	struct MsgPort *usbport = msg->USBReq->io_Message.mn_ReplyPort;
+	struct MsgPort *timerport = NULL, *requests = NULL, *btport = NULL;
+	struct IORequest *btreq = NULL;
+	struct Bluetooth2IFace *bt2 = NULL;
+	struct Bluetooth2AudioIFace *audio = NULL;
+	struct BTACLTransport t;
+	struct BTControllerLocation loc;
+	struct BTControllerInfo info;
+	struct BTHCIError herr;
+	enum BTHCIResult r;
+	uint32 vid = 0, pid = 0;
+	int32 unit = -1;
+	int timer_open = 0, bt_open = 0, i;
+
+	for (i = 0; i < (int)sizeof(hc); i++)
+		((uint8 *)h)[i] = 0;
+	h->IUSBSys = IUSBSys;
+	h->usbreq = msg->USBReq;
+	h->ifnum = ifnum;
+	h->cmd_rtype = USBSDT_DIR_HOSTTODEV | USBSDT_TYP_CLASS | USBSDT_REC_DEVICE;
+
+	IUSBSys->USBGetRawInterfaceAttrs(msg->Object, USBA_VendorID, &vid, USBA_ProductID, &pid, TAG_DONE);
+
+	h->noteport = IExec->AllocSysObjectTags(ASOT_PORT, TAG_DONE);
+	timerport = IExec->AllocSysObjectTags(ASOT_PORT, TAG_DONE);
+	requests = IExec->AllocSysObjectTags(ASOT_PORT, TAG_DONE);
+	btport = IExec->AllocSysObjectTags(ASOT_PORT, TAG_DONE);
+	if (!h->noteport || !timerport || !requests || !btport || !usbport)
+		goto out;
+	h->tr = IExec->AllocSysObjectTags(ASOT_IOREQUEST, ASOIOR_Size, sizeof(struct TimeRequest),
+	    ASOIOR_ReplyPort, timerport, TAG_DONE);
+	btreq = IExec->AllocSysObjectTags(ASOT_IOREQUEST, ASOIOR_Size, sizeof(struct IORequest),
+	    ASOIOR_ReplyPort, btport, TAG_DONE);
+	h->evt_buf = IExec->AllocVecTags(64, AVT_Type, MEMF_SHARED, AVT_Alignment, 32, TAG_DONE);
+	h->acl_buf = IExec->AllocVecTags(1024, AVT_Type, MEMF_SHARED, AVT_Alignment, 32, TAG_DONE);
+	h->cmd_buf = IExec->AllocVecTags(HCI_CMD_MAX, AVT_Type, MEMF_SHARED, AVT_Alignment, 32, TAG_DONE);
+	h->out_buf = IExec->AllocVecTags(ACL_OUT_MAX, AVT_Type, MEMF_SHARED, AVT_Alignment, 32, TAG_DONE);
+	if (!h->tr || !btreq || !h->evt_buf || !h->acl_buf || !h->cmd_buf || !h->out_buf)
+		goto out;
+	if (IExec->OpenDevice("timer.device", UNIT_MICROHZ, (struct IORequest *)h->tr, 0))
+		goto out;
+	timer_open = 1;
+
+	h->ifc = IUSBSys->USBClaimInterface(msg->Object, (APTR)1, h->noteport);
+	if (!h->ifc) {
+		LOG("%04lx:%04lx: can't claim interface %ld\n", vid, pid, (int32)ifnum);
+		goto out;
+	}
+	if (!find_endpoints(h)) {
+		DBG("%04lx:%04lx interface %ld: no event endpoint\n", vid, pid, (int32)ifnum);
+		goto out;
+	}
+	if (h->evt_max == 0 || h->evt_max > 64)
+		h->evt_max = 64;
+	if (h->in_max == 0 || h->in_max > 1024)
+		h->in_max = 64;
+	h->ep0 = IUSBSys->USBGetEndPoint(NULL, h->ifc, 0);
+	h->ep_evt = IUSBSys->USBGetEndPoint(NULL, h->ifc, h->evt_addr);
+	if (h->in_addr && h->out_addr) {
+		h->ep_in = IUSBSys->USBGetEndPoint(NULL, h->ifc, h->in_addr);
+		h->ep_out = IUSBSys->USBGetEndPoint(NULL, h->ifc, h->out_addr);
+	}
+	h->io = IUSBSys->USBAllocRequest(msg->USBReq, TAG_DONE);
+	if (!h->ep0 || !h->ep_evt || !h->io) {
+		LOG("%04lx:%04lx: no endpoint or request\n", vid, pid);
+		goto out;
+	}
+	h->usbsig = 1UL << usbport->mp_SigBit;
+	h->timersig = 1UL << timerport->mp_SigBit;
+	h->notesig = 1UL << h->noteport->mp_SigBit;
+	LOG("%04lx:%04lx interface %ld: events %02lx (%ld), ACL in %02lx (%ld) out %02lx\n",
+	    vid, pid, (int32)ifnum, (uint32)h->evt_addr, (int32)h->evt_max,
+	    (uint32)h->in_addr, (int32)h->in_max, (uint32)h->out_addr);
+
+	if (IExec->OpenDevice(BLUETOOTH2_NAME, 0, btreq, 0)) {
+		LOG("bluetooth2.device is not there\n");
+		goto out;
+	}
+	bt_open = 1;
+	bt2 = (struct Bluetooth2IFace *)IExec->GetInterface((struct Library *)btreq->io_Device,
+	    BLUETOOTH2_INTERFACE, BLUETOOTH2_INTERFACE_VERSION, NULL);
+	if (!bt2) {
+		LOG("bluetooth2.device has no \"%s\" interface version %ld\n",
+		    BLUETOOTH2_INTERFACE, (int32)BLUETOOTH2_INTERFACE_VERSION);
+		goto out;
+	}
+	audio = (struct Bluetooth2AudioIFace *)IExec->GetInterface((struct Library *)btreq->io_Device,
+	    BLUETOOTH2_AUDIO_INTERFACE, BLUETOOTH2_AUDIO_VERSION, NULL);
+
+	t.HCI.Context = h;
+	t.HCI.StartCommand = hci_start_command;
+	t.HCI.ReadEventChunk = hci_read_event_chunk;
+	t.WriteACL = hci_write_acl;
+	t.ReadACLChunk = hci_read_acl_chunk;
+
+	/* the controller must answer before it is offered to the stack */
+	herr.Opcode = 0;
+	herr.Status = 0;
+	herr.TransportError = 0;
+	r = bt2->ResetController(&t.HCI, &herr);
+	if (r == BT_HCI_OK)
+		r = bt2->ReadControllerInfo(&t.HCI, &info, &herr);
+	if (r != BT_HCI_OK) {
+		LOG("%04lx:%04lx: no HCI answer (result %ld, opcode %04lx, status %02lx, transport %ld)\n",
+		    vid, pid, (int32)r, (uint32)herr.Opcode, (uint32)herr.Status, herr.TransportError);
+		goto out;
+	}
+	LOG("HCI %ld.%ld, LMP %ld, manufacturer %ld, address %02lx:%02lx:%02lx:%02lx:%02lx:%02lx\n",
+	    (int32)info.HCIVersion, (int32)info.HCIRevision, (int32)info.LMPVersion,
+	    (int32)info.Manufacturer,
+	    (uint32)info.Address[5], (uint32)info.Address[4], (uint32)info.Address[3],
+	    (uint32)info.Address[2], (uint32)info.Address[1], (uint32)info.Address[0]);
+
+	loc.VendorID = vid;
+	loc.ProductID = pid;
+	loc.EventEndpoint = h->evt_addr;
+	if (!h->ep_in)
+		unit = bt2->le_AddController(requests, &loc, FALSE);
+	else if (audio)
+		unit = audio->AddController(requests, &loc);
+	else
+		unit = bt2->fileshare_AddController(requests, &loc);
+	if (unit < 0) {
+		LOG("bluetooth2.device refused the controller (%ld)\n", unit);
+		goto out;
+	}
+	LOG("unit %ld attached%s\n", unit, h->ep_in ? "" : " (no ACL endpoints)");
+
+	controller_loop(h, bt2, audio, &t, requests);
+
+	bt2->RemoveController(unit, requests);
+	LOG("unit %ld detached: %lu commands, %lu event chunks, ACL %lu out %lu in, "
+	    "%lu timeouts, %lu errors\n", unit, h->n_cmd, h->n_evt, h->n_aclout, h->n_aclin,
+	    h->n_timeout, h->n_err);
+out:
+	if (audio)
+		IExec->DropInterface((struct Interface *)audio);
+	if (bt2)
+		IExec->DropInterface((struct Interface *)bt2);
+	if (bt_open)
+		IExec->CloseDevice(btreq);
+	if (h->io)
+		IUSBSys->USBFreeRequest(h->io);
+	if (h->ifc)
+		IUSBSys->USBDeclaimInterface(h->ifc);
+	if (timer_open)
+		IExec->CloseDevice((struct IORequest *)h->tr);
+	if (h->tr)
+		IExec->FreeSysObject(ASOT_IOREQUEST, h->tr);
+	if (btreq)
+		IExec->FreeSysObject(ASOT_IOREQUEST, btreq);
+	IExec->FreeVec(h->evt_buf);
+	IExec->FreeVec(h->acl_buf);
+	IExec->FreeVec(h->cmd_buf);
+	IExec->FreeVec(h->out_buf);
+	if (h->noteport) {
+		struct Message *m;
+
+		while ((m = IExec->GetMsg(h->noteport)))
+			IExec->ReplyMsg(m);
+		IExec->FreeSysObject(ASOT_PORT, h->noteport);
+	}
+	if (timerport)
+		IExec->FreeSysObject(ASOT_PORT, timerport);
+	if (requests)
+		IExec->FreeSysObject(ASOT_PORT, requests);
+	if (btport)
+		IExec->FreeSysObject(ASOT_PORT, btport);
+}
+
+/* ---- the function driver interface ---- */
+
+struct USBFDIFace;
+
+static uint32 fd_obtain(struct Interface *Self) { return ++Self->Data.RefCount; }
+static uint32 fd_release(struct Interface *Self) { return --Self->Data.RefCount; }
+
+static void fd_getattrsa(struct USBFDIFace *Self, struct TagItem *tags)
+{
+}
+
+static void fd_getattrs(struct USBFDIFace *Self, ...)
+{
+}
+
+static int32 fd_runfunction(struct USBFDIFace *Self, struct USBFDStartupMsg *msg)
+{
+	return USBERR_UNSUPPORTED;
+}
+
+static int32 fd_runinterface(struct USBFDIFace *Self, struct USBFDStartupMsg *msg)
+{
+	struct USBBusIntDsc *id;
+	struct USBSysIFace *IUSBSys;
+
+	if (!msg || !msg->Object || !msg->Descriptor || !msg->USBReq)
+		return USBERR_UNSUPPORTED;
+	id = (struct USBBusIntDsc *)msg->Descriptor;
+	/* the HCI interface; the SCO interface (also E0/01/01) has no
+	   interrupt endpoint and is turned down in run() */
+	if (id->id_Class != 0xE0 || id->id_Subclass != 0x01 || id->id_Protocol != 0x01)
+		return USBERR_UNSUPPORTED;
+	if (id->id_NumEndPoints < 1)
+		return USBERR_UNSUPPORTED;
+
+	IUSBSys = (struct USBSysIFace *)IExec->GetInterface((struct Library *)msg->USBReq->io_Device,
+	    "main", 1, NULL);
+	if (!IUSBSys)
+		return USBERR_UNSUPPORTED;
+	run(msg, IUSBSys, id->id_InterfaceID);
+	IExec->DropInterface((struct Interface *)IUSBSys);
+	return USBERR_NOERROR;
+}
+
+/* ---- the library ---- */
+
+static struct Interface *open_lib(const char *name)
+{
+	struct Library *base = IExec->OpenLibrary(name, 50);
+	struct Interface *ifc;
+
+	if (!base)
+		return NULL;
+	ifc = IExec->GetInterface(base, "main", 1, NULL);
+	if (!ifc)
+		IExec->CloseLibrary(base);
+	return ifc;
+}
+
+static void close_lib(struct Interface *ifc)
+{
+	struct Library *base;
+
+	if (!ifc)
+		return;
+	base = ifc->Data.LibBase;
+	IExec->DropInterface(ifc);
+	IExec->CloseLibrary(base);
+}
+
+static void close_libs(void)
+{
+	close_lib((struct Interface *)IUtility);
+	IUtility = NULL;
+	close_lib((struct Interface *)IDOS);
+	IDOS = NULL;
+}
+
+static struct Library *lib_open(struct LibraryManagerInterface *Self, uint32 version)
+{
+	struct Library *lib = Self->Data.LibBase;
+
+	lib->lib_OpenCnt++;
+	lib->lib_Flags &= ~LIBF_DELEXP;
+	return lib;
+}
+
+static BPTR lib_expunge(struct LibraryManagerInterface *Self)
+{
+	struct BtBase *bb = (struct BtBase *)Self->Data.LibBase;
+	BPTR seg;
+
+	if (bb->lib.lib_OpenCnt) {
+		bb->lib.lib_Flags |= LIBF_DELEXP;
+		return 0;
+	}
+	seg = bb->seglist;
+	close_libs();
+	IExec->Remove(&bb->lib.lib_Node);
+	IExec->DeleteLibrary(&bb->lib);
+	return seg;
+}
+
+static BPTR lib_close(struct LibraryManagerInterface *Self)
+{
+	struct Library *lib = Self->Data.LibBase;
+
+	if (lib->lib_OpenCnt)
+		lib->lib_OpenCnt--;
+	if (!lib->lib_OpenCnt && (lib->lib_Flags & LIBF_DELEXP))
+		return lib_expunge(Self);
+	return 0;
+}
+
+static uint32 mgr_obtain(struct LibraryManagerInterface *Self) { return ++Self->Data.RefCount; }
+static uint32 mgr_release(struct LibraryManagerInterface *Self) { return --Self->Data.RefCount; }
+
+static struct Library *lib_init(struct Library *libbase, BPTR seglist, struct ExecIFace *ie)
+{
+	struct BtBase *bb = (struct BtBase *)libbase;
+
+	IExec = ie;
+	bb->seglist = seglist;
+	IDOS = (struct DOSIFace *)open_lib("dos.library");
+	IUtility = (struct UtilityIFace *)open_lib("utility.library");
+	bb->lib.lib_Node.ln_Type = NT_LIBRARY;
+	bb->lib.lib_Node.ln_Pri = 0;
+	bb->lib.lib_Node.ln_Name = (STRPTR)LIBNAME;
+	bb->lib.lib_Flags = LIBF_SUMUSED | LIBF_CHANGED;
+	bb->lib.lib_Version = VERSION;
+	bb->lib.lib_Revision = REVISION;
+	bb->lib.lib_IdString = (STRPTR)VSTRING;
+	return libbase;
+}
+
+static const APTR mgr_vectors[] = {
+	(APTR)mgr_obtain,
+	(APTR)mgr_release,
+	NULL,
+	NULL,
+	(APTR)lib_open,
+	(APTR)lib_close,
+	(APTR)lib_expunge,
+	NULL,
+	(APTR)-1
+};
+
+static const struct TagItem mgr_tags[] = {
+	{ MIT_Name,        (Tag)"__library" },
+	{ MIT_VectorTable, (Tag)mgr_vectors },
+	{ MIT_Version,     1 },
+	{ TAG_DONE,        0 }
+};
+
+static const APTR main_vectors[] = {
+	(APTR)fd_obtain,
+	(APTR)fd_release,
+	NULL,
+	NULL,
+	(APTR)fd_getattrsa,
+	(APTR)fd_getattrs,
+	(APTR)fd_runfunction,
+	(APTR)fd_runinterface,
+	(APTR)-1
+};
+
+static const struct TagItem main_tags[] = {
+	{ MIT_Name,        (Tag)"main" },
+	{ MIT_VectorTable, (Tag)main_vectors },
+	{ MIT_Version,     1 },
+	{ TAG_DONE,        0 }
+};
+
+static const CONST_APTR lib_interfaces[] = { mgr_tags, main_tags, NULL };
+
+static const struct TagItem lib_create_tags[] = {
+	{ CLT_DataSize,   sizeof(struct BtBase) },
+	{ CLT_InitFunc,   (Tag)lib_init },
+	{ CLT_Interfaces, (Tag)lib_interfaces },
+	{ TAG_DONE,       0 }
+};
+
+static const struct Resident rom_tag __attribute__((used)) = {
+	RTC_MATCHWORD,
+	(struct Resident *)&rom_tag,
+	(APTR)(&rom_tag + 1),
+	RTF_NATIVE | RTF_AUTOINIT,
+	VERSION,
+	NT_LIBRARY,
+	0,
+	(STRPTR)LIBNAME,
+	(STRPTR)VSTRING,
+	(APTR)lib_create_tags
+};

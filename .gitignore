@@ -1,0 +1,5 @@
+loadkmod
+btcheck
+btusbhci.usbfd
+*.o
+*.log

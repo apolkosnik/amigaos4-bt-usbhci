@@ -1,0 +1,8 @@
+FUNCTIONDRIVER
+NAME      "Bluetooth HCI transport for bt2"
+CLASS     0xE0
+SUBCLASS  0x01
+TYPE      INTERFACE
+PRI       5
+STACK     65536
+DRIVER    "btusbhci.usbfd"

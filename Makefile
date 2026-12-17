@@ -1,0 +1,17 @@
+# Bluetooth for AmigaOS 4.1 on G4 Macs (transport for rolsen74's bt2)
+#   make CC=~/opt/ppc-amigaos/bin/ppc-amigaos-gcc
+CC      ?= ppc-amigaos-gcc
+CFLAGS  := -O2 -Wall -std=gnu99 -ffreestanding -fno-builtin -Wno-deprecated-declarations
+BT2     ?= ../bt2
+DEBUG   ?= 0
+all: loadkmod btcheck btusbhci.usbfd
+loadkmod: src/loadkmod.c
+	$(CC) $(CFLAGS) -nostartfiles -nostdlib -o $@ $< -lgcc
+btcheck: src/btcheck.c
+	$(CC) $(CFLAGS) -I$(BT2)/inc_Public -nostartfiles -nostdlib -o $@ $< -lgcc
+btusbhci.usbfd: src/btusbhci.c
+	$(CC) $(CFLAGS) -fno-tree-loop-distribute-patterns -fno-strict-aliasing -mcpu=powerpc \
+	    -DBTUSB_DEBUG=$(DEBUG) -I$(BT2)/inc_Public -nostartfiles -nostdlib -o $@ $< -lgcc
+clean:
+	rm -f loadkmod btcheck btusbhci.usbfd
+.PHONY: all clean

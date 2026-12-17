@@ -1,0 +1,65 @@
+# btusbhci.usbfd: USB Bluetooth transport for bt2 on AmigaOS 4.1
+
+`btusbhci.usbfd` is a USB function driver for AmigaOS 4.1's own USB stack
+(usbsys.device). It connects a USB Bluetooth controller to
+[bt2](https://github.com/rolsen74/bt2), Rene W. Olsen's Bluetooth host stack
+(`bluetooth2.device`). You don't need the replacement USB stack (usb2) that
+bt2 normally runs on.
+
+**Status: 0.1, untested on hardware.** It builds and installs. It has not
+yet talked to a controller: the Apple Bluetooth modules in the G4 Macs this
+was written for (USB 05AC:1000) start in HID proxy mode. In that mode they
+have no HCI interface for the driver to attach to.
+
+## What it does
+
+The driver attaches to Bluetooth HCI interfaces (class E0, subclass 01,
+protocol 01). It follows the USB transport described in the Bluetooth Core
+specification:
+
+- HCI commands are sent as class requests on endpoint 0.
+- HCI events are read from the interrupt IN endpoint.
+- ACL data uses the bulk IN and OUT endpoints of the same interface.
+
+SCO (voice, the isochronous second interface) is not supported.
+
+Each transport call from bt2 does one USB transfer. The call waits for at
+most 1.5 seconds. The controller keeps events and data until the host polls
+for them, and bt2 rebuilds HCI packets from the USB packets.
+
+The driver checks that the controller works before registering it. It
+resets the controller with HCI Reset and reads its version and address.
+Then it registers the controller with `bluetooth2.device`. It serves the
+stack's requests on its own task until the device is unplugged. These
+requests include inquiry, pairing, bonding, SDP, RFCOMM, file sharing, HID
+and audio.
+
+The driver logs to `RAM:btusbhci.log` as well as to the debug output.
+
+## Install
+
+1. Copy `btusbhci.usbfd` to `DEVS:USB/fd/`.
+2. Copy `btusbhci.fdclass` to `DEVS:USB/fdclasses/`.
+
+`bluetooth2.device` must be running before the controller attaches.
+
+## Tools
+
+- **`loadkmod FILE/A,COLDONLY/S,DRY/S`** loads a Kickstart module such as
+  `bluetooth2.kmod` after boot. It starts the module's residents without
+  changing the Kicklayout. `DRY` only lists the residents.
+- **`btcheck`** shows whether bt2's master process is running. It also
+  shows whether `bluetooth2.device` and its `main` interface open.
+
+## Build
+
+Build with the AmigaOS 4 cross compiler and a checkout of bt2. The bt2
+checkout provides the public headers in `inc_Public`.
+
+    make CC=ppc-amigaos-gcc BT2=../bt2
+
+`make DEBUG=1` also logs every request that fails.
+
+## License
+
+GPL-2.0-or-later; see `LICENSE`. bt2 is GPL-3.0-or-later.
