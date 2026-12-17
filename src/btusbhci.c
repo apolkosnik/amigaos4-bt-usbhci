@@ -42,10 +42,10 @@
 
 #define LIBNAME  "btusbhci.usbfd"
 #define VERSION  0
-#define REVISION 1
-#define VSTRING  "btusbhci.usbfd 0.1 (17.12.2026)\r\n"
+#define REVISION 2
+#define VSTRING  "btusbhci.usbfd 0.2 (17.12.2026)\r\n"
 
-static const char __attribute__((used)) vtag[] = "$VER: btusbhci.usbfd 0.1 (17.12.2026)";
+static const char __attribute__((used)) vtag[] = "$VER: btusbhci.usbfd 0.2 (17.12.2026)";
 
 #ifndef BTUSB_DEBUG
 #define BTUSB_DEBUG 0
@@ -95,6 +95,8 @@ struct BtBase {
 
 #define HCI_POLL_US	1500000		/* one read waits this long at most */
 #define HCI_WRITE_US	5000000		/* a command or ACL write */
+#define BT2_WAIT_S	300		/* how long to wait for bluetooth2.device */
+#define BT2_RETRY_S	2
 #define HCI_CMD_MAX	(3 + 255)
 #define ACL_OUT_MAX	(4 + 1021)
 
@@ -197,6 +199,27 @@ static int32 xfer(struct hci *h, struct UsbEndPoint *ep, uint16 cmd, APTR buf, u
 	if (timed_out)
 		return 0;	/* aborted after part of it came in: use that part */
 	return err;
+}
+
+/* Wait the given number of seconds, or less if the device goes away. */
+static void delay(struct hci *h, uint32 seconds)
+{
+	if (h->gone)
+		return;
+	IExec->SetSignal(0, h->timersig);
+	h->tr->Request.io_Command = TR_ADDREQUEST;
+	h->tr->Time.Seconds = seconds;
+	h->tr->Time.Microseconds = 0;
+	IExec->SendIO((struct IORequest *)h->tr);
+	while (!IExec->CheckIO((struct IORequest *)h->tr)) {
+		IExec->Wait(h->timersig | h->notesig);
+		note_poll(h);
+		if (h->gone) {
+			IExec->AbortIO((struct IORequest *)h->tr);
+			break;
+		}
+	}
+	IExec->WaitIO((struct IORequest *)h->tr);
 }
 
 /* ---- the bt2 transport ---- */
@@ -515,11 +538,25 @@ static void run(struct USBFDStartupMsg *msg, struct USBSysIFace *IUSBSys, uint8 
 	    vid, pid, (int32)ifnum, (uint32)h->evt_addr, (int32)h->evt_max,
 	    (uint32)h->in_addr, (int32)h->in_max, (uint32)h->out_addr);
 
-	if (IExec->OpenDevice(BLUETOOTH2_NAME, 0, btreq, 0)) {
-		LOG("bluetooth2.device is not there\n");
-		goto out;
+	/* The USB stack starts drivers early in the boot, before
+	   S:User-Startup loads bt2: wait for it. */
+	for (i = 0; !h->gone; i += BT2_RETRY_S) {
+		if (!IExec->OpenDevice(BLUETOOTH2_NAME, 0, btreq, 0)) {
+			bt_open = 1;
+			break;
+		}
+		if (i >= BT2_WAIT_S) {
+			LOG("bluetooth2.device did not appear in %ld s, giving up\n", (int32)BT2_WAIT_S);
+			goto out;
+		}
+		if (i == 0)
+			LOG("waiting for bluetooth2.device\n");
+		delay(h, BT2_RETRY_S);
 	}
-	bt_open = 1;
+	if (!bt_open)
+		goto out;	/* unplugged while waiting */
+	if (i)
+		LOG("bluetooth2.device is there after %ld s\n", (int32)i);
 	bt2 = (struct Bluetooth2IFace *)IExec->GetInterface((struct Library *)btreq->io_Device,
 	    BLUETOOTH2_INTERFACE, BLUETOOTH2_INTERFACE_VERSION, NULL);
 	if (!bt2) {

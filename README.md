@@ -6,7 +6,7 @@
 (`bluetooth2.device`). You don't need the replacement USB stack (usb2) that
 bt2 normally runs on.
 
-**Status: 0.1, untested on hardware.** It builds and installs. It has not
+**Status: 0.2, untested on hardware.** It builds and installs. It has not
 yet talked to a controller: the Apple Bluetooth modules in the G4 Macs this
 was written for (USB 05AC:1000) start in HID proxy mode. In that mode they
 have no HCI interface for the driver to attach to.
@@ -41,7 +41,9 @@ The driver logs to `RAM:btusbhci.log` as well as to the debug output.
 1. Copy `btusbhci.usbfd` to `DEVS:USB/fd/`.
 2. Copy `btusbhci.fdclass` to `DEVS:USB/fdclasses/`.
 
-`bluetooth2.device` must be running before the controller attaches.
+If `bluetooth2.device` is not running yet when the controller attaches, the
+driver waits for it for up to five minutes. This covers the usual case
+where `S:User-Startup` loads bt2 after the USB stack has started.
 
 ## Tools
 
