@@ -42,10 +42,10 @@
 
 #define LIBNAME  "btusbhci.usbfd"
 #define VERSION  0
-#define REVISION 3
-#define VSTRING  "btusbhci.usbfd 0.3 (17.12.2026)\r\n"
+#define REVISION 4
+#define VSTRING  "btusbhci.usbfd 0.4 (17.12.2026)\r\n"
 
-static const char __attribute__((used)) vtag[] = "$VER: btusbhci.usbfd 0.3 (17.12.2026)";
+static const char __attribute__((used)) vtag[] = "$VER: btusbhci.usbfd 0.4 (17.12.2026)";
 
 #ifndef BTUSB_DEBUG
 #define BTUSB_DEBUG 0
@@ -108,7 +108,9 @@ struct BtBase {
 struct hci {
 	struct USBSysIFace *IUSBSys;
 	struct IORequest *usbreq;	/* the stack's request (control transfers) */
-	struct USBIOReq *io;		/* reads and writes */
+	struct USBIOReq *io;		/* ACL writes */
+	struct USBIOReq *io_evt, *io_acl;	/* reads, left pending across calls */
+	uint8 evt_busy, acl_busy;
 	struct TimeRequest *tr;
 	struct MsgPort *noteport;	/* detach notes */
 	uint32 usbsig, timersig, notesig;
@@ -201,6 +203,69 @@ static int32 xfer(struct hci *h, struct UsbEndPoint *ep, uint16 cmd, APTR buf, u
 	return err;
 }
 
+/*
+ * A read on the event (interrupt) or ACL (bulk) IN endpoint. Aborting an
+ * IN transfer can leave the host's data toggle out of step with the
+ * device, and the device's next packet is then dropped as a repeat: an
+ * HCI event lost for good. So a read that has not finished after us
+ * microseconds stays queued, and the next call waits for the same one.
+ * Returns 0 (with *actual), USBERR_TIMEOUT, USBERR_DETACHED or the stack's
+ * error.
+ */
+static int32 read_pending(struct hci *h, struct USBIOReq *io, uint8 *busy, struct UsbEndPoint *ep,
+    APTR buf, uint32 len, uint32 us, uint32 *actual)
+{
+	int32 err;
+
+	*actual = 0;
+	if (h->gone)
+		return USBERR_DETACHED;
+	if (!*busy) {
+		io->io_Command = CMD_READ;
+		io->io_EndPoint = ep;
+		io->io_Data = buf;
+		io->io_Length = len;
+		io->io_SetupData = NULL;
+		io->io_SetupLength = 0;
+		io->io_Actual = 0;
+		io->io_TimeOut = 0;
+		io->io_UsbFlags = 0;
+		IExec->SendIO((struct IORequest *)io);
+		*busy = 1;
+	}
+	if (!IExec->CheckIO((struct IORequest *)io)) {
+		IExec->SetSignal(0, h->timersig);
+		h->tr->Request.io_Command = TR_ADDREQUEST;
+		h->tr->Time.Seconds = us / 1000000;
+		h->tr->Time.Microseconds = us % 1000000;
+		IExec->SendIO((struct IORequest *)h->tr);
+		/* the USB signal is shared with the other pending read: test
+		   this request itself after every wake-up */
+		while (!IExec->CheckIO((struct IORequest *)io) && !IExec->CheckIO((struct IORequest *)h->tr)) {
+			IExec->Wait(h->usbsig | h->timersig | h->notesig);
+			note_poll(h);
+			if (h->gone)
+				break;
+		}
+		if (!IExec->CheckIO((struct IORequest *)h->tr))
+			IExec->AbortIO((struct IORequest *)h->tr);
+		IExec->WaitIO((struct IORequest *)h->tr);
+	}
+	if (h->gone)
+		return USBERR_DETACHED;
+	if (!IExec->CheckIO((struct IORequest *)io))
+		return USBERR_TIMEOUT;		/* still queued: next time */
+	IExec->WaitIO((struct IORequest *)io);
+	*busy = 0;
+	*actual = io->io_Actual;
+	err = io->io_Error;
+	if (err == USBERR_STALL) {
+		LOG("IN endpoint %02lx stalled, clearing\n", (uint32)(ep == h->ep_evt ? h->evt_addr : h->in_addr));
+		h->IUSBSys->USBEPDestall(h->usbreq, ep);
+	}
+	return err;
+}
+
 /* Wait the given number of seconds, or less if the device goes away. */
 static void delay(struct hci *h, uint32 seconds)
 {
@@ -268,17 +333,30 @@ static int32_t hci_read_event_chunk(void *context, const uint8_t **data, uint32_
 
 	*data = h->evt_buf;
 	*length = 0;
-	err = xfer(h, h->ep_evt, CMD_READ, h->evt_buf, h->evt_max, HCI_POLL_US, &actual);
+	err = read_pending(h, h->io_evt, &h->evt_busy, h->ep_evt, h->evt_buf, h->evt_max, HCI_POLL_US, &actual);
 	if (err == USBERR_TIMEOUT || (!err && !actual)) {
 		h->n_timeout++;
 		return BT_HCI_TRANSPORT_TIMEOUT;
 	}
 	if (err) {
 		h->n_err++;
+		DBG("event read failed: error %ld, %ld bytes\n", err, actual);
 		return err;
 	}
 	*length = actual;
 	h->n_evt++;
+	if (BTUSB_DEBUG) {
+		uint32 i;
+		char line[3 * 16 + 1];
+		for (i = 0; i < actual && i < 16; i++) {
+			static const char hx[] = "0123456789abcdef";
+			line[3 * i] = hx[h->evt_buf[i] >> 4];
+			line[3 * i + 1] = hx[h->evt_buf[i] & 15];
+			line[3 * i + 2] = ' ';
+		}
+		line[3 * i] = 0;
+		LOG("event chunk %ld: %s\n", actual, line);
+	}
 	return 0;
 }
 
@@ -314,7 +392,7 @@ static int32_t hci_read_acl_chunk(void *context, const uint8_t **data, uint32_t 
 	*length = 0;
 	if (!h->ep_in)
 		return USBERR_NOENDPOINT;
-	err = xfer(h, h->ep_in, CMD_READ, h->acl_buf, h->in_max, HCI_POLL_US, &actual);
+	err = read_pending(h, h->io_acl, &h->acl_busy, h->ep_in, h->acl_buf, h->in_max, HCI_POLL_US, &actual);
 	if (err == USBERR_TIMEOUT || (!err && !actual)) {
 		h->n_timeout++;
 		return BT_HCI_TRANSPORT_TIMEOUT;
@@ -406,6 +484,11 @@ static void controller_loop(struct hci *h, struct Bluetooth2IFace *bt2,
 			IExec->ReplyMsg(&p->Message);
 			continue;
 		}
+		DBG("request: inquiry %ld pair %ld bond %ld name %ld HID %ld visible %ld info %ld\n",
+		    (int32)(PROBE_HAS(p, Inquiry) && p->Inquiry != NULL), (int32)(PROBE_HAS(p, Pair) && p->Pair != NULL),
+		    (int32)(PROBE_HAS(p, Bond) && p->Bond != NULL), (int32)(PROBE_HAS(p, RemoteName) && p->RemoteName != NULL),
+		    (int32)(PROBE_HAS(p, HID) && p->HID != NULL), (int32)(PROBE_HAS(p, Visibility) && p->Visibility != NULL),
+		    (int32)(p->Info != NULL));
 		/* every request starts from a freshly reset controller */
 		p->Result = bt2->ResetController(&t->HCI, p->Error);
 		if (p->Result == BT_HCI_OK)
@@ -527,7 +610,9 @@ static void run(struct USBFDStartupMsg *msg, struct USBSysIFace *IUSBSys, uint8 
 		h->ep_out = IUSBSys->USBGetEndPoint(NULL, h->ifc, h->out_addr);
 	}
 	h->io = IUSBSys->USBAllocRequest(msg->USBReq, TAG_DONE);
-	if (!h->ep0 || !h->ep_evt || !h->io) {
+	h->io_evt = IUSBSys->USBAllocRequest(msg->USBReq, TAG_DONE);
+	h->io_acl = IUSBSys->USBAllocRequest(msg->USBReq, TAG_DONE);
+	if (!h->ep0 || !h->ep_evt || !h->io || !h->io_evt || !h->io_acl) {
 		LOG("%04lx:%04lx: no endpoint or request\n", vid, pid);
 		goto out;
 	}
@@ -625,6 +710,18 @@ out:
 		IExec->DropInterface((struct Interface *)bt2);
 	if (bt_open)
 		IExec->CloseDevice(btreq);
+	if (h->evt_busy) {
+		IExec->AbortIO((struct IORequest *)h->io_evt);
+		IExec->WaitIO((struct IORequest *)h->io_evt);
+	}
+	if (h->acl_busy) {
+		IExec->AbortIO((struct IORequest *)h->io_acl);
+		IExec->WaitIO((struct IORequest *)h->io_acl);
+	}
+	if (h->io_evt)
+		IUSBSys->USBFreeRequest(h->io_evt);
+	if (h->io_acl)
+		IUSBSys->USBFreeRequest(h->io_acl);
 	if (h->io)
 		IUSBSys->USBFreeRequest(h->io);
 	if (h->ifc)

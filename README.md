@@ -6,10 +6,11 @@
 (`bluetooth2.device`). You don't need the replacement USB stack (usb2) that
 bt2 normally runs on.
 
-**Status: 0.3.** On a 17" PowerBook G4 (PowerBook5,7) the driver switches
-the built-in Apple Bluetooth module to HCI mode at boot, resets it, reads
-its version and address, and registers it with bt2. Scanning, pairing and
-connections have not been tried yet.
+**Status: 0.4.** On a 17" PowerBook G4 (PowerBook5,7) and a Mac mini G4
+the driver switches the built-in Apple Bluetooth module to HCI mode at
+boot, resets it, reads its version and address, and registers it with
+bt2. A scan from bt2's Bluetooth prefs completes. Pairing and connections
+have not been tried yet.
 
 ## Apple's Bluetooth module
 
@@ -43,9 +44,12 @@ specification:
 
 SCO (voice, the isochronous second interface) is not supported.
 
-Each transport call from bt2 does one USB transfer. The call waits for at
-most 1.5 seconds. The controller keeps events and data until the host polls
-for them, and bt2 rebuilds HCI packets from the USB packets.
+Each transport call from bt2 waits for at most 1.5 seconds. The controller
+keeps events and data until the host polls for them, and bt2 rebuilds HCI
+packets from the USB packets. A read that has not finished in that time
+stays queued, and the next call waits for the same read. Aborting it
+instead can put the host's data toggle out of step with the device, and
+the device's next packet, an HCI event, would then be dropped.
 
 The driver checks that the controller works before registering it. It
 resets the controller with HCI Reset and reads its version and address.
