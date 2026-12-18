@@ -42,10 +42,10 @@
 
 #define LIBNAME  "btusbhci.usbfd"
 #define VERSION  0
-#define REVISION 6
-#define VSTRING  "btusbhci.usbfd 0.6 (18.12.2026)\r\n"
+#define REVISION 7
+#define VSTRING  "btusbhci.usbfd 0.7 (18.12.2026)\r\n"
 
-static const char __attribute__((used)) vtag[] = "$VER: btusbhci.usbfd 0.6 (18.12.2026)";
+static const char __attribute__((used)) vtag[] = "$VER: btusbhci.usbfd 0.7 (18.12.2026)";
 
 #ifndef BTUSB_DEBUG
 #define BTUSB_DEBUG 0
@@ -65,6 +65,7 @@ int32 _start(void)
 struct ExecIFace *IExec;
 static struct DOSIFace *IDOS;
 static struct UtilityIFace *IUtility;
+static struct SignalSemaphore *logsem;	/* one writer at a time: a task runs per interface */
 
 /* Log a line to the serial debug output and, as the kernel's debug
    buffer is not always readable, to LOGFILE too. */
@@ -80,14 +81,18 @@ static void VARARGS68K logf(const char *fmt, ...)
 	IUtility->VSNPrintf(line, sizeof(line), fmt, va_getlinearva(ap, APTR));
 	va_end(ap);
 	IExec->DebugPrintF("btusbhci: %s", line);
-	if (!IDOS)
+	if (!IDOS || !logsem)
 		return;
+	/* Two tasks that open the file and seek to its end at the same time
+	   write at the same position, and one line overwrites the other. */
+	IExec->ObtainSemaphore(logsem);
 	fh = IDOS->Open(LOGFILE, MODE_READWRITE);
-	if (!fh)
-		return;
-	IDOS->ChangeFilePosition(fh, 0, OFFSET_END);
-	IDOS->FPuts(fh, line);
-	IDOS->Close(fh);
+	if (fh) {
+		IDOS->ChangeFilePosition(fh, 0, OFFSET_END);
+		IDOS->FPuts(fh, line);
+		IDOS->Close(fh);
+	}
+	IExec->ReleaseSemaphore(logsem);
 }
 
 struct BtBase {
@@ -937,6 +942,10 @@ static void close_libs(void)
 	IUtility = NULL;
 	close_lib((struct Interface *)IDOS);
 	IDOS = NULL;
+	if (logsem) {
+		IExec->FreeSysObject(ASOT_SEMAPHORE, logsem);
+		logsem = NULL;
+	}
 }
 
 static struct Library *lib_open(struct LibraryManagerInterface *Self, uint32 version)
@@ -986,6 +995,7 @@ static struct Library *lib_init(struct Library *libbase, BPTR seglist, struct Ex
 	bb->seglist = seglist;
 	IDOS = (struct DOSIFace *)open_lib("dos.library");
 	IUtility = (struct UtilityIFace *)open_lib("utility.library");
+	logsem = IExec->AllocSysObjectTags(ASOT_SEMAPHORE, TAG_DONE);
 	bb->lib.lib_Node.ln_Type = NT_LIBRARY;
 	bb->lib.lib_Node.ln_Pri = 0;
 	bb->lib.lib_Node.ln_Name = (STRPTR)LIBNAME;

@@ -6,7 +6,7 @@
 (`bluetooth2.device`). You don't need the replacement USB stack (usb2) that
 bt2 normally runs on.
 
-**Status: 0.6.** On a 17" PowerBook G4 (PowerBook5,7) and a Mac mini G4
+**Status: 0.7.** On a 17" PowerBook G4 (PowerBook5,7) and a Mac mini G4
 the driver switches the built-in Apple Bluetooth module to HCI mode at
 boot, resets it, reads its version and address, and registers it with
 bt2. On the PowerBook, a scan from bt2's Bluetooth prefs completes, and
@@ -98,6 +98,10 @@ where `S:User-Startup` loads bt2 after the USB stack has started.
   changing the Kicklayout. `DRY` only lists the residents.
 - **`btcheck`** shows whether bt2's master process is running. It also
   shows whether `bluetooth2.device` and its `main` interface open.
+- **`btscan UNIT/K/N,ECHO/K`** scans for devices from the Shell through a
+  controller registered with bt2 (unit 0 by default) and lists their
+  addresses and device classes. `ECHO=<address>` instead connects to that
+  device and sends an L2CAP echo, which tests outgoing connections.
 - **`btprobe.usbfd`** with `btprobe.fdclass` is a diagnostic driver for
   05AC:1000. At boot it writes the module's descriptors to
   `RAM:btprobe.log`. If `SYS:btprobe.value` exists, it sends that one hex

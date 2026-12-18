@@ -4,3 +4,4 @@ btusbhci.usbfd
 *.o
 *.log
 btprobe.usbfd
+btscan
