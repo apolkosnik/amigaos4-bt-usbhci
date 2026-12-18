@@ -42,10 +42,10 @@
 
 #define LIBNAME  "btusbhci.usbfd"
 #define VERSION  0
-#define REVISION 2
-#define VSTRING  "btusbhci.usbfd 0.2 (17.12.2026)\r\n"
+#define REVISION 3
+#define VSTRING  "btusbhci.usbfd 0.3 (17.12.2026)\r\n"
 
-static const char __attribute__((used)) vtag[] = "$VER: btusbhci.usbfd 0.2 (17.12.2026)";
+static const char __attribute__((used)) vtag[] = "$VER: btusbhci.usbfd 0.3 (17.12.2026)";
 
 #ifndef BTUSB_DEBUG
 #define BTUSB_DEBUG 0
@@ -531,6 +531,12 @@ static void run(struct USBFDStartupMsg *msg, struct USBSysIFace *IUSBSys, uint8 
 		LOG("%04lx:%04lx: no endpoint or request\n", vid, pid);
 		goto out;
 	}
+	/* usbsys gives no IDs for an interface: ask the device */
+	if (!IUSBSys->USBEPControlXfer(h->usbreq, h->ep0, USBREQC_GET_DESCRIPTOR, USBSDT_DIR_DEVTOHOST,
+	    0x0100, 0, h->evt_buf, 18, TAG_DONE)) {
+		vid = h->evt_buf[8] | (h->evt_buf[9] << 8);
+		pid = h->evt_buf[10] | (h->evt_buf[11] << 8);
+	}
 	h->usbsig = 1UL << usbport->mp_SigBit;
 	h->timersig = 1UL << timerport->mp_SigBit;
 	h->notesig = 1UL << h->noteport->mp_SigBit;
@@ -588,8 +594,8 @@ static void run(struct USBFDStartupMsg *msg, struct USBSysIFace *IUSBSys, uint8 
 	LOG("HCI %ld.%ld, LMP %ld, manufacturer %ld, address %02lx:%02lx:%02lx:%02lx:%02lx:%02lx\n",
 	    (int32)info.HCIVersion, (int32)info.HCIRevision, (int32)info.LMPVersion,
 	    (int32)info.Manufacturer,
-	    (uint32)info.Address[5], (uint32)info.Address[4], (uint32)info.Address[3],
-	    (uint32)info.Address[2], (uint32)info.Address[1], (uint32)info.Address[0]);
+	    (uint32)info.Address[0], (uint32)info.Address[1], (uint32)info.Address[2],
+	    (uint32)info.Address[3], (uint32)info.Address[4], (uint32)info.Address[5]);
 
 	loc.VendorID = vid;
 	loc.ProductID = pid;
@@ -668,6 +674,47 @@ static int32 fd_runfunction(struct USBFDIFace *Self, struct USBFDStartupMsg *msg
 	return USBERR_UNSUPPORTED;
 }
 
+/*
+ * Apple's Bluetooth module (05AC:1000) starts in HID proxy mode: a boot
+ * keyboard and a boot mouse, no HCI interface. Its mouse interface (1)
+ * carries a one-byte vendor feature report (usage page FF00, usage 1);
+ * writing 0x00 to it makes the module leave the bus and come back as an
+ * HCI controller (05AC:8205, class E0), which run() then serves.
+ * btswitch.fdclass offers us interface 0 of 05AC:1000 for this.
+ */
+static int32 switch_to_hci(struct USBFDStartupMsg *msg, struct USBSysIFace *IUSBSys)
+{
+	struct UsbInterface *ifc;
+	struct UsbEndPoint *ep0;
+	uint8 *buf;
+	uint32 vid = 0, pid = 0;
+	int32 err = -1;
+
+	if (!(buf = IExec->AllocVecTags(32, AVT_Type, MEMF_SHARED, AVT_Alignment, 32, TAG_DONE)))
+		return USBERR_UNSUPPORTED;
+	if (!(ifc = IUSBSys->USBClaimInterface(msg->Object, (APTR)1, NULL))) {
+		IExec->FreeVec(buf);
+		return USBERR_UNSUPPORTED;
+	}
+	if ((ep0 = IUSBSys->USBGetEndPoint(NULL, ifc, 0)) &&
+	    !IUSBSys->USBEPControlXfer(msg->USBReq, ep0, USBREQC_GET_DESCRIPTOR, USBSDT_DIR_DEVTOHOST,
+	    0x0100, 0, buf, 18, TAG_DONE)) {
+		vid = buf[8] | (buf[9] << 8);
+		pid = buf[10] | (buf[11] << 8);
+	}
+	if (ep0 && vid == 0x05AC && pid == 0x1000) {
+		buf[0] = 0x00;
+		err = IUSBSys->USBEPControlXfer(msg->USBReq, ep0, 0x09 /* SET_REPORT */,
+		    USBSDT_DIR_HOSTTODEV | USBSDT_TYP_CLASS | USBSDT_REC_INTERFACE,
+		    0x0300 /* feature report, ID 0 */, 1 /* interface */, buf, 1, TAG_DONE);
+		/* the module drops off the bus at once, so a timeout is normal */
+		LOG("%04lx:%04lx: switched to HCI mode (%ld)\n", vid, pid, err);
+	}
+	IUSBSys->USBDeclaimInterface(ifc);
+	IExec->FreeVec(buf);
+	return USBERR_NOERROR;
+}
+
 static int32 fd_runinterface(struct USBFDIFace *Self, struct USBFDStartupMsg *msg)
 {
 	struct USBBusIntDsc *id;
@@ -676,6 +723,19 @@ static int32 fd_runinterface(struct USBFDIFace *Self, struct USBFDStartupMsg *ms
 	if (!msg || !msg->Object || !msg->Descriptor || !msg->USBReq)
 		return USBERR_UNSUPPORTED;
 	id = (struct USBBusIntDsc *)msg->Descriptor;
+	if (id->id_Class == 0x03) {
+		/* only through btswitch.fdclass: Apple's module in HID proxy mode */
+		int32 r = USBERR_UNSUPPORTED;
+		if (id->id_InterfaceID != 0)
+			return USBERR_UNSUPPORTED;
+		IUSBSys = (struct USBSysIFace *)IExec->GetInterface((struct Library *)msg->USBReq->io_Device,
+		    "main", 1, NULL);
+		if (IUSBSys) {
+			r = switch_to_hci(msg, IUSBSys);
+			IExec->DropInterface((struct Interface *)IUSBSys);
+		}
+		return r;
+	}
 	/* the HCI interface; the SCO interface (also E0/01/01) has no
 	   interrupt endpoint and is turned down in run() */
 	if (id->id_Class != 0xE0 || id->id_Subclass != 0x01 || id->id_Protocol != 0x01)

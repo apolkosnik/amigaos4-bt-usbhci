@@ -6,10 +6,30 @@
 (`bluetooth2.device`). You don't need the replacement USB stack (usb2) that
 bt2 normally runs on.
 
-**Status: 0.2, untested on hardware.** It builds and installs. It has not
-yet talked to a controller: the Apple Bluetooth modules in the G4 Macs this
-was written for (USB 05AC:1000) start in HID proxy mode. In that mode they
-have no HCI interface for the driver to attach to.
+**Status: 0.3.** On a 17" PowerBook G4 (PowerBook5,7) the driver switches
+the built-in Apple Bluetooth module to HCI mode at boot, resets it, reads
+its version and address, and registers it with bt2. Scanning, pairing and
+connections have not been tried yet.
+
+## Apple's Bluetooth module
+
+The Bluetooth modules in G4 Macs (USB 05AC:1000) start in HID proxy mode.
+They show up as a boot keyboard and a boot mouse, so a Bluetooth keyboard
+and mouse work before any Bluetooth software runs. In this mode there is
+no HCI interface.
+
+The module's mouse interface (interface 1) has a one-byte vendor feature
+report: usage page FF00, usage 1, no report ID. Writing 0x00 to it with a
+HID SET_REPORT request makes the module leave the bus. It comes back as
+USB 05AC:8205 with a standard HCI interface (class E0). This was found by
+reading the module's own descriptors (see `src/btprobe.c`).
+
+`btswitch.fdclass` offers the module's first HID interface to
+`btusbhci.usbfd`, ahead of the system's HID drivers. The driver checks
+that the device is 05AC:1000 and sends the switch. When the module comes
+back as an HCI controller, the driver attaches to it as to any other.
+The module in the PowerBook is a CSR chip with Bluetooth 2.0 + EDR, so
+pairing uses PINs (no Secure Simple Pairing).
 
 ## What it does
 
@@ -40,6 +60,9 @@ The driver logs to `RAM:btusbhci.log` as well as to the debug output.
 
 1. Copy `btusbhci.usbfd` to `DEVS:USB/fd/`.
 2. Copy `btusbhci.fdclass` to `DEVS:USB/fdclasses/`.
+3. For Apple's module (05AC:1000), copy `btswitch.fdclass` to
+   `DEVS:USB/fdclasses/` too. The module's HID proxy keyboard and mouse are
+   then gone after the switch, so use a USB or the built-in keyboard.
 
 If `bluetooth2.device` is not running yet when the controller attaches, the
 driver waits for it for up to five minutes. This covers the usual case
@@ -52,6 +75,11 @@ where `S:User-Startup` loads bt2 after the USB stack has started.
   changing the Kicklayout. `DRY` only lists the residents.
 - **`btcheck`** shows whether bt2's master process is running. It also
   shows whether `bluetooth2.device` and its `main` interface open.
+- **`btprobe.usbfd`** with `btprobe.fdclass` is a diagnostic driver for
+  05AC:1000. At boot it writes the module's descriptors to
+  `RAM:btprobe.log`. If `SYS:btprobe.value` exists, it sends that one hex
+  byte to the feature report once and logs whether the module leaves the
+  bus. Do not install it together with `btswitch.fdclass`.
 
 ## Build
 

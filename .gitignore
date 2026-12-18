@@ -3,3 +3,4 @@ btcheck
 btusbhci.usbfd
 *.o
 *.log
+btprobe.usbfd

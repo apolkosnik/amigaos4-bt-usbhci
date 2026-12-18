@@ -1,0 +1,9 @@
+FUNCTIONDRIVER
+NAME      "Apple Bluetooth module: HID proxy to HCI"
+VENDOR    0x05AC
+PRODUCT   0x1000
+CLASS     0x03
+TYPE      INTERFACE
+PRI       20
+STACK     32768
+DRIVER    "btusbhci.usbfd"
