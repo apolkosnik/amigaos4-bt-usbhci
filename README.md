@@ -6,11 +6,13 @@
 (`bluetooth2.device`). You don't need the replacement USB stack (usb2) that
 bt2 normally runs on.
 
-**Status: 0.4.** On a 17" PowerBook G4 (PowerBook5,7) and a Mac mini G4
+**Status: 0.5.** On a 17" PowerBook G4 (PowerBook5,7) and a Mac mini G4
 the driver switches the built-in Apple Bluetooth module to HCI mode at
 boot, resets it, reads its version and address, and registers it with
-bt2. A scan from bt2's Bluetooth prefs completes. Pairing and connections
-have not been tried yet.
+bt2. On the PowerBook, a scan from bt2's Bluetooth prefs completes, and
+pairing with headphones works, including the encrypted link and ACL data
+on a later connection. Audio playback and HID devices have not been tried
+yet.
 
 ## Apple's Bluetooth module
 
@@ -29,8 +31,14 @@ reading the module's own descriptors (see `src/btprobe.c`).
 `btusbhci.usbfd`, ahead of the system's HID drivers. The driver checks
 that the device is 05AC:1000 and sends the switch. When the module comes
 back as an HCI controller, the driver attaches to it as to any other.
-The module in the PowerBook is a CSR chip with Bluetooth 2.0 + EDR, so
-pairing uses PINs (no Secure Simple Pairing).
+The module in the PowerBook (05AC:8205 after the switch) is a CSR chip
+with Bluetooth 2.0 + EDR. The Mac mini's (05AC:8204) is a CSR chip with
+Bluetooth 1.2. Neither has Secure Simple Pairing, so pairing needs a PIN.
+
+bt2 asks for a connection with packet types 0x330E, which include the
+"do not use EDR packets" bits that Bluetooth 2.0 added. A 1.2 controller
+refuses the command because those bits are reserved there, so for
+controllers older than 2.0 the driver clears them from Create Connection.
 
 ## What it does
 

@@ -42,10 +42,10 @@
 
 #define LIBNAME  "btusbhci.usbfd"
 #define VERSION  0
-#define REVISION 4
-#define VSTRING  "btusbhci.usbfd 0.4 (17.12.2026)\r\n"
+#define REVISION 5
+#define VSTRING  "btusbhci.usbfd 0.5 (17.12.2026)\r\n"
 
-static const char __attribute__((used)) vtag[] = "$VER: btusbhci.usbfd 0.4 (17.12.2026)";
+static const char __attribute__((used)) vtag[] = "$VER: btusbhci.usbfd 0.5 (17.12.2026)";
 
 #ifndef BTUSB_DEBUG
 #define BTUSB_DEBUG 0
@@ -119,6 +119,7 @@ struct hci {
 	uint8 ifnum, evt_addr, in_addr, out_addr;
 	uint16 evt_max, in_max;
 	uint8 cmd_rtype;		/* 0x20 (device) or 0x21 (interface) */
+	uint8 hci_ver;			/* HCI version; 0 until read */
 	uint8 gone;			/* detached */
 	uint8 *evt_buf, *acl_buf, *cmd_buf, *out_buf;
 	uint32 n_cmd, n_evt, n_aclout, n_aclin, n_timeout, n_err;
@@ -301,6 +302,21 @@ static int32_t hci_start_command(void *context, const uint8_t *command, uint32_t
 		return USBERR_BADARGS;
 	for (i = 0; i < length; i++)
 		h->cmd_buf[i] = command[i];
+	/* Create Connection: the packet type bits 1, 2, 8, 9, 12 and 13 say
+	   which EDR packets not to use since Bluetooth 2.0 (HCI version 3).
+	   They are reserved before that, and a 1.2 controller refuses the
+	   command (status 0x12) when they are set. */
+	if (h->hci_ver && h->hci_ver < 3 && length >= 3 + 13 &&
+	    command[0] == 0x05 && command[1] == 0x04) {
+		uint16 pt = h->cmd_buf[9] | (h->cmd_buf[10] << 8);
+		if (pt & 0x3306) {
+			DBG("Create Connection: packet types %04lx -> %04lx (no EDR before 2.0)\n",
+			    (uint32)pt, (uint32)(pt & ~0x3306));
+			pt &= ~0x3306;
+			h->cmd_buf[9] = pt & 0xff;
+			h->cmd_buf[10] = pt >> 8;
+		}
+	}
 	note_poll(h);
 
 	err = h->IUSBSys->USBEPControlXfer(h->usbreq, h->ep0, 0 /* bRequest */,
@@ -676,6 +692,7 @@ static void run(struct USBFDStartupMsg *msg, struct USBSysIFace *IUSBSys, uint8 
 		    vid, pid, (int32)r, (uint32)herr.Opcode, (uint32)herr.Status, herr.TransportError);
 		goto out;
 	}
+	h->hci_ver = info.HCIVersion;
 	LOG("HCI %ld.%ld, LMP %ld, manufacturer %ld, address %02lx:%02lx:%02lx:%02lx:%02lx:%02lx\n",
 	    (int32)info.HCIVersion, (int32)info.HCIRevision, (int32)info.LMPVersion,
 	    (int32)info.Manufacturer,
