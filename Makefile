@@ -4,6 +4,7 @@ CC      ?= ppc-amigaos-gcc
 CFLAGS  := -O2 -Wall -std=gnu99 -ffreestanding -fno-builtin -Wno-deprecated-declarations
 BT2     ?= ../bt2
 DEBUG   ?= 0
+LOGFILE ?= RAM:btusbhci.log
 all: loadkmod btcheck btusbhci.usbfd btprobe.usbfd
 loadkmod: src/loadkmod.c
 	$(CC) $(CFLAGS) -nostartfiles -nostdlib -o $@ $< -lgcc
@@ -11,7 +12,7 @@ btcheck: src/btcheck.c
 	$(CC) $(CFLAGS) -I$(BT2)/inc_Public -nostartfiles -nostdlib -o $@ $< -lgcc
 btusbhci.usbfd: src/btusbhci.c
 	$(CC) $(CFLAGS) -fno-tree-loop-distribute-patterns -fno-strict-aliasing -mcpu=powerpc \
-	    -DBTUSB_DEBUG=$(DEBUG) -I$(BT2)/inc_Public -nostartfiles -nostdlib -o $@ $< -lgcc
+	    -DBTUSB_DEBUG=$(DEBUG) -DLOGFILE='"$(LOGFILE)"' -I$(BT2)/inc_Public -nostartfiles -nostdlib -o $@ $< -lgcc
 btprobe.usbfd: src/btprobe.c
 	$(CC) $(CFLAGS) -fno-tree-loop-distribute-patterns -fno-strict-aliasing -mcpu=powerpc \
 	    -nostartfiles -nostdlib -o $@ $< -lgcc

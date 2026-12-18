@@ -6,7 +6,7 @@
 (`bluetooth2.device`). You don't need the replacement USB stack (usb2) that
 bt2 normally runs on.
 
-**Status: 0.5.** On a 17" PowerBook G4 (PowerBook5,7) and a Mac mini G4
+**Status: 0.6.** On a 17" PowerBook G4 (PowerBook5,7) and a Mac mini G4
 the driver switches the built-in Apple Bluetooth module to HCI mode at
 boot, resets it, reads its version and address, and registers it with
 bt2. On the PowerBook, a scan from bt2's Bluetooth prefs completes, and
@@ -57,7 +57,15 @@ keeps events and data until the host polls for them, and bt2 rebuilds HCI
 packets from the USB packets. A read that has not finished in that time
 stays queued, and the next call waits for the same read. Aborting it
 instead can put the host's data toggle out of step with the device, and
-the device's next packet, an HCI event, would then be dropped.
+the device's next packet, an HCI event, would then be dropped. An ACL
+write that has not finished in 5 seconds is aborted, and the driver then
+clears the endpoint, which resets the data toggle on both sides.
+
+A failed USB read loses one packet, as a timeout does. bt2 ends the whole
+operation, a HID session included, on any transport error, so up to three
+read errors in a row are passed to bt2 as timeouts. After every HCI Reset
+the driver drops ACL data that a queued read picked up for an earlier
+link, since a new link can get the same connection handle.
 
 The driver checks that the controller works before registering it. It
 resets the controller with HCI Reset and reads its version and address.
@@ -67,6 +75,9 @@ requests include inquiry, pairing, bonding, SDP, RFCOMM, file sharing, HID
 and audio.
 
 The driver logs to `RAM:btusbhci.log` as well as to the debug output.
+`make DEBUG=1` logs every request and event chunk, and
+`make LOGFILE=SYS:btusbhci.log` puts the log on disk, where it survives a
+crash or a restart.
 
 ## Install
 

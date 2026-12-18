@@ -42,15 +42,17 @@
 
 #define LIBNAME  "btusbhci.usbfd"
 #define VERSION  0
-#define REVISION 5
-#define VSTRING  "btusbhci.usbfd 0.5 (17.12.2026)\r\n"
+#define REVISION 6
+#define VSTRING  "btusbhci.usbfd 0.6 (18.12.2026)\r\n"
 
-static const char __attribute__((used)) vtag[] = "$VER: btusbhci.usbfd 0.5 (17.12.2026)";
+static const char __attribute__((used)) vtag[] = "$VER: btusbhci.usbfd 0.6 (18.12.2026)";
 
 #ifndef BTUSB_DEBUG
 #define BTUSB_DEBUG 0
 #endif
+#ifndef LOGFILE
 #define LOGFILE "RAM:btusbhci.log"
+#endif
 #define LOG(...) logf(__VA_ARGS__)
 #define DBG(...) do { if (BTUSB_DEBUG) LOG(__VA_ARGS__); } while (0)
 
@@ -99,6 +101,7 @@ struct BtBase {
 #define BT2_RETRY_S	2
 #define HCI_CMD_MAX	(3 + 255)
 #define ACL_OUT_MAX	(4 + 1021)
+#define READ_ERR_MAX	3		/* USB read errors in a row passed off as timeouts */
 
 
 #define PROBE_HAS(p, f) \
@@ -121,6 +124,7 @@ struct hci {
 	uint8 cmd_rtype;		/* 0x20 (device) or 0x21 (interface) */
 	uint8 hci_ver;			/* HCI version; 0 until read */
 	uint8 gone;			/* detached */
+	uint8 evt_errs, acl_errs;	/* read errors in a row */
 	uint8 *evt_buf, *acl_buf, *cmd_buf, *out_buf;
 	uint32 n_cmd, n_evt, n_aclout, n_aclin, n_timeout, n_err;
 };
@@ -193,6 +197,12 @@ static int32 xfer(struct hci *h, struct UsbEndPoint *ep, uint16 cmd, APTR buf, u
 	err = io->io_Error;
 	if (h->gone)
 		return USBERR_DETACHED;
+	if (timed_out) {
+		/* Aborting the transfer can leave the data toggle out of step,
+		   and the device would then drop the next packet as a repeat.
+		   Clearing the endpoint resets the toggle on both sides. */
+		h->IUSBSys->USBEPDestall(h->usbreq, ep);
+	}
 	if (timed_out && !*actual)
 		return USBERR_TIMEOUT;
 	if (err == USBERR_STALL) {
@@ -341,6 +351,16 @@ static int32_t hci_start_command(void *context, const uint8_t *command, uint32_t
 	return err;
 }
 
+/* A failed read loses one USB packet, much as a timeout does. bt2 ends
+   the whole operation (a HID session too) on any other error, so a few
+   errors in a row are reported as timeouts, which bt2 rides out. */
+static int32_t read_error(int32 err, uint8 *errs)
+{
+	if (err == USBERR_DETACHED || ++*errs > READ_ERR_MAX)
+		return err;
+	return BT_HCI_TRANSPORT_TIMEOUT;
+}
+
 static int32_t hci_read_event_chunk(void *context, const uint8_t **data, uint32_t *length)
 {
 	struct hci *h = context;
@@ -356,9 +376,10 @@ static int32_t hci_read_event_chunk(void *context, const uint8_t **data, uint32_
 	}
 	if (err) {
 		h->n_err++;
-		DBG("event read failed: error %ld, %ld bytes\n", err, actual);
-		return err;
+		LOG("event read failed: error %ld, %ld bytes\n", err, actual);
+		return read_error(err, &h->evt_errs);
 	}
+	h->evt_errs = 0;
 	*length = actual;
 	h->n_evt++;
 	if (BTUSB_DEBUG) {
@@ -415,8 +436,10 @@ static int32_t hci_read_acl_chunk(void *context, const uint8_t **data, uint32_t 
 	}
 	if (err) {
 		h->n_err++;
-		return err;
+		LOG("ACL read failed: error %ld, %ld bytes\n", err, actual);
+		return read_error(err, &h->acl_errs);
 	}
+	h->acl_errs = 0;
 	*length = actual;
 	h->n_aclin++;
 	return 0;
@@ -507,6 +530,16 @@ static void controller_loop(struct hci *h, struct Bluetooth2IFace *bt2,
 		    (int32)(p->Info != NULL));
 		/* every request starts from a freshly reset controller */
 		p->Result = bt2->ResetController(&t->HCI, p->Error);
+		/* A reset closes every link: ACL data a queued read picked up
+		   after the last request belongs to none of the new ones, and
+		   a new link can get the same handle. */
+		if (h->acl_busy && IExec->CheckIO((struct IORequest *)h->io_acl)) {
+			IExec->WaitIO((struct IORequest *)h->io_acl);
+			h->acl_busy = 0;
+			if (h->io_acl->io_Actual)
+				DBG("dropped %ld bytes of old ACL data\n", (int32)h->io_acl->io_Actual);
+		}
+		h->evt_errs = h->acl_errs = 0;
 		if (p->Result == BT_HCI_OK)
 			p->Result = serve(bt2, audio, t, p);
 		if (p->Result != BT_HCI_OK)
@@ -611,6 +644,13 @@ static void run(struct USBFDStartupMsg *msg, struct USBSysIFace *IUSBSys, uint8 
 		LOG("%04lx:%04lx: can't claim interface %ld\n", vid, pid, (int32)ifnum);
 		goto out;
 	}
+	h->ep0 = IUSBSys->USBGetEndPoint(NULL, h->ifc, 0);
+	/* usbsys gives no IDs for an interface: ask the device */
+	if (h->ep0 && !IUSBSys->USBEPControlXfer(h->usbreq, h->ep0, USBREQC_GET_DESCRIPTOR, USBSDT_DIR_DEVTOHOST,
+	    0x0100, 0, h->evt_buf, 18, TAG_DONE)) {
+		vid = h->evt_buf[8] | (h->evt_buf[9] << 8);
+		pid = h->evt_buf[10] | (h->evt_buf[11] << 8);
+	}
 	if (!find_endpoints(h)) {
 		DBG("%04lx:%04lx interface %ld: no event endpoint\n", vid, pid, (int32)ifnum);
 		goto out;
@@ -619,7 +659,6 @@ static void run(struct USBFDStartupMsg *msg, struct USBSysIFace *IUSBSys, uint8 
 		h->evt_max = 64;
 	if (h->in_max == 0 || h->in_max > 1024)
 		h->in_max = 64;
-	h->ep0 = IUSBSys->USBGetEndPoint(NULL, h->ifc, 0);
 	h->ep_evt = IUSBSys->USBGetEndPoint(NULL, h->ifc, h->evt_addr);
 	if (h->in_addr && h->out_addr) {
 		h->ep_in = IUSBSys->USBGetEndPoint(NULL, h->ifc, h->in_addr);
@@ -631,12 +670,6 @@ static void run(struct USBFDStartupMsg *msg, struct USBSysIFace *IUSBSys, uint8 
 	if (!h->ep0 || !h->ep_evt || !h->io || !h->io_evt || !h->io_acl) {
 		LOG("%04lx:%04lx: no endpoint or request\n", vid, pid);
 		goto out;
-	}
-	/* usbsys gives no IDs for an interface: ask the device */
-	if (!IUSBSys->USBEPControlXfer(h->usbreq, h->ep0, USBREQC_GET_DESCRIPTOR, USBSDT_DIR_DEVTOHOST,
-	    0x0100, 0, h->evt_buf, 18, TAG_DONE)) {
-		vid = h->evt_buf[8] | (h->evt_buf[9] << 8);
-		pid = h->evt_buf[10] | (h->evt_buf[11] << 8);
 	}
 	h->usbsig = 1UL << usbport->mp_SigBit;
 	h->timersig = 1UL << timerport->mp_SigBit;
@@ -802,7 +835,7 @@ static int32 switch_to_hci(struct USBFDStartupMsg *msg, struct USBSysIFace *IUSB
 	struct UsbEndPoint *ep0;
 	uint8 *buf;
 	uint32 vid = 0, pid = 0;
-	int32 err = -1;
+	int32 err = -1, r = USBERR_UNSUPPORTED;
 
 	if (!(buf = IExec->AllocVecTags(32, AVT_Type, MEMF_SHARED, AVT_Alignment, 32, TAG_DONE)))
 		return USBERR_UNSUPPORTED;
@@ -821,12 +854,18 @@ static int32 switch_to_hci(struct USBFDStartupMsg *msg, struct USBSysIFace *IUSB
 		err = IUSBSys->USBEPControlXfer(msg->USBReq, ep0, 0x09 /* SET_REPORT */,
 		    USBSDT_DIR_HOSTTODEV | USBSDT_TYP_CLASS | USBSDT_REC_INTERFACE,
 		    0x0300 /* feature report, ID 0 */, 1 /* interface */, buf, 1, TAG_DONE);
-		/* the module drops off the bus at once, so a timeout is normal */
-		LOG("%04lx:%04lx: switched to HCI mode (%ld)\n", vid, pid, err);
+		/* the module drops off the bus at once: a timeout (or the
+		   device going away) means it switched; a refusal means it
+		   did not, and the HID driver may have the interface */
+		if (err == USBERR_NOERROR || err == USBERR_TIMEOUT || err == USBERR_DETACHED) {
+			LOG("%04lx:%04lx: switched to HCI mode (%ld)\n", vid, pid, err);
+			r = USBERR_NOERROR;
+		} else
+			LOG("%04lx:%04lx: switch to HCI mode refused (%ld)\n", vid, pid, err);
 	}
 	IUSBSys->USBDeclaimInterface(ifc);
 	IExec->FreeVec(buf);
-	return USBERR_NOERROR;
+	return r;
 }
 
 static int32 fd_runinterface(struct USBFDIFace *Self, struct USBFDStartupMsg *msg)
