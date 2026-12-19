@@ -42,10 +42,10 @@
 
 #define LIBNAME  "btusbhci.usbfd"
 #define VERSION  0
-#define REVISION 7
-#define VSTRING  "btusbhci.usbfd 0.7 (18.12.2026)\r\n"
+#define REVISION 8
+#define VSTRING  "btusbhci.usbfd 0.8 (18.12.2026)\r\n"
 
-static const char __attribute__((used)) vtag[] = "$VER: btusbhci.usbfd 0.7 (18.12.2026)";
+static const char __attribute__((used)) vtag[] = "$VER: btusbhci.usbfd 0.8 (18.12.2026)";
 
 #ifndef BTUSB_DEBUG
 #define BTUSB_DEBUG 0
@@ -142,6 +142,7 @@ struct hci {
 	uint8 evt_errs, acl_errs;	/* read errors in a row */
 	uint8 *evt_buf, *acl_buf, *cmd_buf, *out_buf;
 	uint32 n_cmd, n_evt, n_aclout, n_aclin, n_timeout, n_err;
+	uint8 audio_polled;		/* bt2's audio-route has PlayPolled (version 2) */
 };
 
 /* ---- USB transfers ---- */
@@ -260,6 +261,8 @@ static int32 read_pending(struct hci *h, struct USBIOReq *io, uint8 *busy, struc
 		*busy = 1;
 	}
 	if (!IExec->CheckIO((struct IORequest *)io)) {
+		if (!us)
+			return USBERR_TIMEOUT;	/* a poll: nothing yet, and no wait */
 		IExec->SetSignal(0, h->timersig);
 		h->tr->Request.io_Command = TR_ADDREQUEST;
 		h->tr->Time.Seconds = us / 1000000;
@@ -452,9 +455,9 @@ static int32_t hci_write_acl(void *context, const uint8_t *packet, uint32_t leng
 	return err;
 }
 
-static int32_t hci_read_acl_chunk(void *context, const uint8_t **data, uint32_t *length)
+/* us = 0: a poll, which returns at once when nothing has arrived */
+static int32_t read_acl_chunk(struct hci *h, const uint8_t **data, uint32_t *length, uint32 us)
 {
-	struct hci *h = context;
 	uint32 actual;
 	int32 err;
 
@@ -462,8 +465,10 @@ static int32_t hci_read_acl_chunk(void *context, const uint8_t **data, uint32_t 
 	*length = 0;
 	if (!h->ep_in)
 		return USBERR_NOENDPOINT;
-	err = read_pending(h, h->io_acl, &h->acl_busy, h->ep_in, h->acl_buf, h->in_max, HCI_POLL_US, &actual);
+	err = read_pending(h, h->io_acl, &h->acl_busy, h->ep_in, h->acl_buf, h->in_max, us, &actual);
 	if (err == USBERR_TIMEOUT || (!err && !actual)) {
+		if (!us)
+			return BT_HCI_TRANSPORT_TIMEOUT;
 		h->n_timeout++;
 		if (BTUSB_DEBUG >= 2)
 			LOG("ACL in: timeout (%s)\n", err ? "nothing yet" : "empty packet");
@@ -482,6 +487,18 @@ static int32_t hci_read_acl_chunk(void *context, const uint8_t **data, uint32_t 
 	return 0;
 }
 
+static int32_t hci_read_acl_chunk(void *context, const uint8_t **data, uint32_t *length)
+{
+	return read_acl_chunk(context, data, length, HCI_POLL_US);
+}
+
+/* For bt2 while it streams audio: lets it answer the headphones, such as
+   their AVRCP buttons, between media packets. */
+static int32_t hci_poll_acl_chunk(void *context, const uint8_t **data, uint32_t *length)
+{
+	return read_acl_chunk(context, data, length, 0);
+}
+
 /* ---- serving bluetooth2.device ---- */
 
 static enum BTHCIResult serve(struct Bluetooth2IFace *bt2, struct Bluetooth2AudioIFace *audio,
@@ -498,8 +515,13 @@ static enum BTHCIResult serve(struct Bluetooth2IFace *bt2, struct Bluetooth2Audi
 			return bt2->hid_Monitor(t, p->HID, p->Error);
 		return bt2->hidinput_Connect(t, (struct BTHIDInput *)p->HID, p->Error);
 	}
-	if (PROBE_HAS(p, AudioRoute) && p->AudioRoute)
-		return audio ? audio->Play(t, p->AudioRoute, p->Error) : BT_HCI_UNSUPPORTED;
+	if (PROBE_HAS(p, AudioRoute) && p->AudioRoute) {
+		if (!audio)
+			return BT_HCI_UNSUPPORTED;
+		if (((struct hci *)t->HCI.Context)->audio_polled)
+			return audio->PlayPolled(t, hci_poll_acl_chunk, p->AudioRoute, p->Error);
+		return audio->Play(t, p->AudioRoute, p->Error);
+	}
 	if (PROBE_HAS(p, PCM) && p->PCM)
 		return bt2->pcm_Play(t, p->PCM, p->Error);
 	if (PROBE_HAS(p, Audio) && p->Audio)
@@ -741,8 +763,15 @@ static void run(struct USBFDStartupMsg *msg, struct USBSysIFace *IUSBSys, uint8 
 		    BLUETOOTH2_INTERFACE, (int32)BLUETOOTH2_INTERFACE_VERSION);
 		goto out;
 	}
+	/* version 2 adds PlayPolled, for the headphones' buttons; an older bt2 has 1 */
 	audio = (struct Bluetooth2AudioIFace *)IExec->GetInterface((struct Library *)btreq->io_Device,
-	    BLUETOOTH2_AUDIO_INTERFACE, BLUETOOTH2_AUDIO_VERSION, NULL);
+	    BLUETOOTH2_AUDIO_INTERFACE, BLUETOOTH2_AUDIO_POLLED_VERSION, NULL);
+	if (audio)
+		h->audio_polled = 1;
+	else
+		audio = (struct Bluetooth2AudioIFace *)IExec->GetInterface((struct Library *)btreq->io_Device,
+		    BLUETOOTH2_AUDIO_INTERFACE, 1, NULL);
+	LOG("audio-route interface: %s\n", h->audio_polled ? "version 2 (AVRCP buttons)" : audio ? "version 1" : "none");
 
 	t.HCI.Context = h;
 	t.HCI.StartCommand = hci_start_command;

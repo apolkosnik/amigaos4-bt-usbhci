@@ -6,7 +6,7 @@
 (`bluetooth2.device`). You don't need the replacement USB stack (usb2) that
 bt2 normally runs on.
 
-**Status: 0.7.** On a 17" PowerBook G4 (PowerBook5,7) and a Mac mini G4
+**Status: 0.8.** On a 17" PowerBook G4 (PowerBook5,7) and a Mac mini G4
 the driver switches the built-in Apple Bluetooth module to HCI mode at
 boot, resets it, reads its version and address, and registers it with
 bt2. On the PowerBook, a scan from bt2's Bluetooth prefs completes, and
@@ -152,6 +152,17 @@ The driver logs to `RAM:btaudio.log`.
 - **Upgrading needs a restart.** A copy that is already loaded stays in
   memory, even after `avail flush`. Restart after installing a new
   version.
+
+### Headphone buttons
+
+While audio streams, the headphones' play/pause, stop, next and previous
+buttons reach AmigaOS as the media keys of a multimedia keyboard (rawkeys
+0x73, 0x72, 0x75 and 0x74), so any program that handles those keys reacts
+to them. The volume buttons are left to the headphones. This needs
+`btusbhci.usbfd` 0.8 and a bt2 that offers version 2 of its
+`audio-route` interface, which adds AVRCP; that bt2 change is not
+published yet. With an older bt2 the driver plays audio as before, without
+the buttons.
 
 `btaudiotest SECONDS/K/N,FREQ/K/N,MODE/K` plays a tone through an AHI
 audio mode chosen by its ID, without changing the AHI preferences. By
