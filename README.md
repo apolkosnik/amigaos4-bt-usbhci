@@ -111,8 +111,13 @@ interface of `bluetooth2.device`. Once A2DP is set up, bt2 pulls audio as
 fast as it sends the SBC stream. The driver mixes that much with AHI's
 mixer each time, so bt2's pacing is also AHI's timing.
 
-If the stream cannot run, the driver keeps AHI's clock going in silence and
-tries to connect again every 10 seconds. This happens when no output is
+While the stream is not running, for example while bt2 connects, the driver
+keeps AHI's clock going in real time. It keeps up to 6 seconds of what AHI
+mixes, and plays that first once the stream starts. The sound that opened
+the connection is then heard late instead of lost. Silence at the start
+of that buffer is skipped, so playback catches up at the next pause. If
+the connection fails, the buffered sound is dropped, and the driver tries
+to connect again every 10 seconds. This happens when no output is
 saved, when the peer is off or out of range, and when the adapter is busy.
 Programs that play through AHI never wait for the headphones.
 
@@ -139,10 +144,9 @@ The driver logs to `RAM:btaudio.log`.
 
 ### Limits
 
-- **Connection delay.** When the link is closed, playback first waits two
-  to five seconds while bt2 connects and sets up A2DP. Sounds shorter than that are cut
-  off, such as AHI Prefs' **Play a test sound** and system beeps.
-  Programs that stream audio are delayed instead.
+- **Connection delay.** When the link is closed, sound comes out two to
+  five seconds late while bt2 connects and sets up A2DP. Playback stays
+  that late until the next pause in the sound.
 - **No volume control.** The driver has no volume control of its own, so
   AHI Prefs shows the volume as "Muted". The sound is not muted.
 - **Upgrading needs a restart.** A copy that is already loaded stays in

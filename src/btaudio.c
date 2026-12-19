@@ -20,10 +20,14 @@
  * the link.
  *
  * Until the stream runs, and whenever it cannot (no route saved, peer off
- * or out of range, adapter busy), the worker keeps AHI's clock going by
- * mixing in real time into nothing, and tries to connect again every
- * RETRY_S seconds, so a program that plays through AHI never waits for
- * the headphones.
+ * or out of range, adapter busy), a clock task keeps AHI's clock going in
+ * real time, so a program that plays through AHI never waits for the
+ * headphones. What it mixes goes into a buffer of up to RING_S seconds,
+ * which the stream plays first once it runs, so the sound that started the
+ * connection is heard. Silence at the front of that buffer is dropped, so
+ * the delay goes back to nothing at the next pause. If the connection
+ * fails, the buffer is emptied, and the worker tries again every RETRY_S
+ * seconds.
  */
 #include <stdarg.h>
 #include <stdint.h>
@@ -43,8 +47,8 @@
 #include <interfaces/bluetooth2control.h>
 
 #define VERSION   6
-#define REVISION  2
-#define VSTRING   "btaudio.audio 6.2 (18.12.2026)\r\n"
+#define REVISION  3
+#define VSTRING   "btaudio.audio 6.3 (18.12.2026)\r\n"
 
 #ifndef LOGFILE
 #define LOGFILE "RAM:btaudio.log"
@@ -54,6 +58,9 @@
 #define LINGER_S    30          /* silence kept streaming after the last program stops */
 #define MAX_CLIENTS 4           /* programs playing at once */
 #define CHUNK       512         /* frames mixed per step */
+#define RING_S      6           /* most audio kept while the stream is not running */
+#define SILENT_BLK  256         /* frames of silence dropped at once from the buffer */
+#define SILENT_MAX  4           /* sample values this small count as silence */
 #define TICK_FRAMES(rate) ((rate) / 50)
 
 struct ExecIFace *IExec;
@@ -92,7 +99,13 @@ static struct {
     uint32 sent;
     struct BTAudioRoute route;
     int16 scratch[2 * CHUNK];
+    int16 mixed[2 * CHUNK];
     int32 sum[2 * CHUNK];
+    /* audio mixed while no stream ran, native interleaved stereo */
+    int16 *ring;
+    uint32 ring_size, ring_head, ring_len;  /* in frames */
+    struct Process *clock;
+    int clock_quit;
 } g;
 
 void *memset(void *d, int c, unsigned long n)
@@ -200,12 +213,98 @@ static int any_at(uint32 rate)
     return 0;
 }
 
+/* Mix n frames (n <= CHUNK) of every program into out, as native
+   interleaved stereo at the stream's rate. Called with g.lock held. */
+static void mix_all(int16 *out, uint32 n)
+{
+    uint32 i, j;
+    int32 v;
+
+    memset(g.sum, 0, n * 8);
+    for (i = 0; i < g.count; i++) {
+        struct bta *b = g.clients[i];
+        if (b->rate != g.rate) {
+            mix_aside(b, n, g.rate);
+            continue;
+        }
+        mix(b, g.scratch, n);
+        for (j = 0; j < 2 * n; j++)
+            g.sum[j] += g.scratch[j];
+    }
+    for (j = 0; j < 2 * n; j++) {
+        v = g.sum[j];
+        out[j] = v > 32767 ? 32767 : v < -32768 ? -32768 : v;
+    }
+}
+
+/* The buffer of audio mixed while no stream ran. All with g.lock held. */
+static void ring_put(const int16 *src, uint32 n)
+{
+    uint32 tail;
+
+    if (n > g.ring_size) {
+        src += 2 * (n - g.ring_size);
+        n = g.ring_size;
+    }
+    if (g.ring_len + n > g.ring_size) {     /* full: drop the oldest */
+        uint32 d = g.ring_len + n - g.ring_size;
+        g.ring_head = (g.ring_head + d) % g.ring_size;
+        g.ring_len -= d;
+    }
+    while (n) {
+        uint32 k;
+        tail = (g.ring_head + g.ring_len) % g.ring_size;
+        k = g.ring_size - tail;
+        if (k > n)
+            k = n;
+        memcpy(g.ring + 2 * tail, src, k * 4);
+        g.ring_len += k;
+        src += 2 * k;
+        n -= k;
+    }
+}
+
+static uint32 ring_get(int16 *dst, uint32 n)
+{
+    uint32 got = 0;
+
+    while (n && g.ring_len) {
+        uint32 k = g.ring_size - g.ring_head;
+        if (k > g.ring_len)
+            k = g.ring_len;
+        if (k > n)
+            k = n;
+        memcpy(dst, g.ring + 2 * g.ring_head, k * 4);
+        g.ring_head = (g.ring_head + k) % g.ring_size;
+        g.ring_len -= k;
+        dst += 2 * k;
+        got += k;
+        n -= k;
+    }
+    return got;
+}
+
+/* Drop whole blocks of silence at the front, so the delay the buffer adds
+   goes away at the next pause. */
+static void ring_skip_silence(void)
+{
+    while (g.ring_len >= SILENT_BLK) {
+        uint32 i, f = g.ring_head;
+        for (i = 0; i < SILENT_BLK; i++, f = f + 1 == g.ring_size ? 0 : f + 1) {
+            int16 l = g.ring[2 * f], r = g.ring[2 * f + 1];
+            if (l > SILENT_MAX || l < -SILENT_MAX || r > SILENT_MAX || r < -SILENT_MAX)
+                return;
+        }
+        g.ring_head = (g.ring_head + SILENT_BLK) % g.ring_size;
+        g.ring_len -= SILENT_BLK;
+    }
+}
+
 /* bt2 pulls the next stretch of audio, on the controller's task. Returning
    0 ends the stream. */
 static int32_t read_pcm(void *context, uint8_t *data, uint32_t length)
 {
-    uint32 frames = length / 4, n, i, j;
-    int32 v;
+    uint32 frames = length / 4, n, k, j;
 
     IExec->ObtainSemaphore(&g.lock);
     g.streaming = 1;
@@ -214,7 +313,7 @@ static int32_t read_pcm(void *context, uint8_t *data, uint32_t length)
         IExec->ReleaseSemaphore(&g.lock);
         return 0;
     }
-    if (!g.count) {
+    if (!g.count && !g.ring_len) {
         if (g.idle >= g.linger) {
             IExec->ReleaseSemaphore(&g.lock);
             return 0;
@@ -224,28 +323,29 @@ static int32_t read_pcm(void *context, uint8_t *data, uint32_t length)
         memset(data, 0, length);
         return length;
     }
-    g.idle = 0;
+    if (g.count)
+        g.idle = 0;
     while (frames) {
         n = frames < CHUNK ? frames : CHUNK;
-        memset(g.sum, 0, n * 8);
-        for (i = 0; i < g.count; i++) {
-            struct bta *b = g.clients[i];
-            if (b->rate != g.rate) {
-                mix_aside(b, n, g.rate);
-                continue;
+        if (g.ring_len) {
+            /* what was mixed before the stream ran plays first; live
+               audio queues behind it */
+            if (g.count) {
+                mix_all(g.mixed, n);
+                ring_put(g.mixed, n);
             }
-            mix(b, g.scratch, n);
-            for (j = 0; j < 2 * n; j++)
-                g.sum[j] += g.scratch[j];
+            ring_skip_silence();
+            k = ring_get(g.mixed, n);
+            if (k < n)
+                memset(g.mixed + 2 * k, 0, (n - k) * 4);
+        } else if (g.count) {
+            mix_all(g.mixed, n);
+        } else {
+            memset(g.mixed, 0, n * 4);
         }
         for (j = 0; j < 2 * n; j++, data += 2) {
-            v = g.sum[j];
-            if (v > 32767)
-                v = 32767;
-            else if (v < -32768)
-                v = -32768;
-            data[0] = v & 0xff;
-            data[1] = (v >> 8) & 0xff;
+            data[0] = g.mixed[j] & 0xff;
+            data[1] = (g.mixed[j] >> 8) & 0xff;
         }
         frames -= n;
     }
@@ -259,22 +359,65 @@ static void sent_pcm(void *context, uint32_t frames)
     g.sent = frames;
 }
 
-/* With no stream: keep every program's clock going for about s seconds,
-   mixing into nothing. Returns 0 as soon as nobody plays. */
-static int run_silent(uint32 s)
+static uint32 ticks_now(void)
 {
-    uint32 ticks, i;
+    struct DateStamp ds;
+
+    IDOS->DateStamp(&ds);
+    return ((uint32)ds.ds_Days * 1440 + ds.ds_Minute) * 50 * 60 + ds.ds_Tick;
+}
+
+/* While no stream runs, run AHI in real time into the buffer. */
+static void clock_task(void)
+{
+    uint32 last = ticks_now(), now, dt, acc = 0, n, k;
+    struct Task *worker;
+
+    for (;;) {
+        IDOS->Delay(1);
+        now = ticks_now();
+        dt = now - last;
+        last = now;
+        if (dt > 10)
+            dt = 10;            /* after a stall, do not race to catch up */
+        IExec->ObtainSemaphore(&g.lock);
+        if (g.clock_quit)
+            break;
+        if (g.count && !g.streaming && g.rate) {
+            acc += dt * g.rate;
+            n = acc / 50;
+            acc %= 50;
+            while (n) {
+                k = n < CHUNK ? n : CHUNK;
+                mix_all(g.mixed, k);
+                ring_put(g.mixed, k);
+                n -= k;
+            }
+        } else {
+            acc = 0;
+        }
+        IExec->ReleaseSemaphore(&g.lock);
+    }
+    worker = (struct Task *)g.worker;
+    IExec->Forbid();
+    g.clock = NULL;
+    IExec->ReleaseSemaphore(&g.lock);
+    IExec->Signal(worker, SIGBREAKF_CTRL_F);
+}
+
+/* After a connection that failed: wait about s seconds, while anybody
+   plays. */
+static void wait_retry(uint32 s)
+{
+    uint32 ticks;
     int playing = 1;
 
     for (ticks = 0; ticks < s * 50 && playing; ticks++) {
         IDOS->Delay(1);
         IExec->ObtainSemaphore(&g.lock);
-        for (i = 0; i < g.count; i++)
-            mix_aside(g.clients[i], TICK_FRAMES(g.clients[i]->rate), g.clients[i]->rate);
         playing = g.count != 0;
         IExec->ReleaseSemaphore(&g.lock);
     }
-    return playing;
 }
 
 static uint32 linger_seconds(void)
@@ -328,11 +471,9 @@ static int play_once(uint32 rate)
         g.route.PCM.Audio.Rate = rate;
         g.route.PCM.Read = read_pcm;
         g.route.Sent = sent_pcm;
-        g.rate = rate;
         g.linger = linger * rate;
         g.idle = 0;
         g.sent = 0;
-        g.streaming = 0;
         g.restart = 0;
         IExec->ReleaseSemaphore(&g.lock);
         memset(&error, 0, sizeof(error));
@@ -344,8 +485,10 @@ static int play_once(uint32 rate)
             g.restart ? "ended for a new rate" : g.streaming ? "ended" : "did not start",
             (int32)result, (uint32)error.Opcode, (uint32)error.Status, error.TransportError,
             (uint32)g.route.PCM.Audio.Signal, (uint32)g.route.PCM.Audio.Status, g.sent);
+        IExec->ObtainSemaphore(&g.lock);
         ran = g.streaming;
         g.streaming = 0;
+        IExec->ReleaseSemaphore(&g.lock);
     }
     if (audio)
         IExec->DropInterface((struct Interface *)audio);
@@ -357,29 +500,87 @@ static int play_once(uint32 rate)
     return ran;
 }
 
+/* Start and stop the clock task. Called with g.lock held; stop_clock()
+   lets go of it while it waits. */
+static void start_clock(void)
+{
+    g.clock_quit = 0;
+    g.clock = IDOS->CreateNewProcTags(
+        NP_Entry, (APTR)clock_task,
+        NP_Name, "btaudio.audio clock",
+        NP_Priority, 21,
+        NP_Child, FALSE,
+        NP_Input, ZERO,
+        NP_Output, ZERO,
+        NP_CloseInput, FALSE,
+        NP_CloseOutput, FALSE,
+        TAG_DONE);
+}
+
+static void stop_clock(void)
+{
+    if (g.clock) {
+        g.clock_quit = 1;
+        IExec->ReleaseSemaphore(&g.lock);
+        IExec->Wait(SIGBREAKF_CTRL_F);
+        IExec->ObtainSemaphore(&g.lock);
+    }
+}
+
 /* Runs while anybody plays or the stream lingers. It keeps the library
    open, so its code stays loaded. */
 static void worker(void)
 {
-    uint32 rate;
+    uint32 rate, frames;
+
+    IExec->SetSignal(0, SIGBREAKF_CTRL_F);
+    frames = RING_S * 48000;
+    g.ring = IExec->AllocVecTags(frames * 4, AVT_Type, MEMF_SHARED, TAG_DONE);
+    IExec->ObtainSemaphore(&g.lock);
+    g.ring_size = g.ring ? frames : 0;
+    g.ring_head = g.ring_len = 0;
+    g.streaming = 0;
+    g.rate = 0;
+    start_clock();
+    IExec->ReleaseSemaphore(&g.lock);
+    if (!g.ring || !g.clock)
+        logf("no %s: AHI waits while connecting\n", g.clock ? "buffer" : "clock task");
 
     for (;;) {
         IExec->ObtainSemaphore(&g.lock);
-        if (!g.count) {
-            g.worker = NULL;
-            g.base->lib_OpenCnt--;
-            IExec->ReleaseSemaphore(&g.lock);
-            logf("link closed\n");
-            return;
+        if (!g.count && !g.ring_len) {
+            stop_clock();
+            if (!g.count)
+                break;
+            start_clock();      /* somebody started while it stopped */
         }
-        rate = g.clients[0]->rate;
+        rate = g.count ? g.clients[0]->rate : g.rate;
+        if (rate != g.rate)
+            g.ring_head = g.ring_len = 0;   /* mixed at the old rate */
+        g.rate = rate;
         IExec->ReleaseSemaphore(&g.lock);
 
         /* after a stream that ran (lingered out, a new rate, or the peer
-           went away) try again at once; after a failed connect, wait */
-        if (!play_once(rate))
-            run_silent(RETRY_S);
+           went away) try again at once; after a failed connect, drop what
+           was buffered for it, and wait */
+        if (!play_once(rate)) {
+            IExec->ObtainSemaphore(&g.lock);
+            if (g.ring_len)
+                logf("dropped %lu buffered frames\n", g.ring_len);
+            g.ring_head = g.ring_len = 0;
+            IExec->ReleaseSemaphore(&g.lock);
+            wait_retry(RETRY_S);
+        }
     }
+    /* still holding g.lock */
+    if (g.ring)
+        IExec->FreeVec(g.ring);
+    g.ring = NULL;
+    g.ring_size = g.ring_head = g.ring_len = 0;
+    g.worker = NULL;
+    g.base->lib_OpenCnt--;
+    IExec->ReleaseSemaphore(&g.lock);
+    logf("link closed\n");
 }
 
 /* ------------------------------------------------------------------ */
