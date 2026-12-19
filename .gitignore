@@ -5,3 +5,7 @@ btusbhci.usbfd
 *.log
 btprobe.usbfd
 btscan
+btaudio.audio
+btaudio.audio.debug
+BLUETOOTH
+btaudiotest

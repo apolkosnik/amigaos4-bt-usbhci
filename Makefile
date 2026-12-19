@@ -5,7 +5,7 @@ CFLAGS  := -O2 -Wall -std=gnu99 -ffreestanding -fno-builtin -Wno-deprecated-decl
 BT2     ?= ../bt2
 DEBUG   ?= 0
 LOGFILE ?= RAM:btusbhci.log
-all: loadkmod btcheck btscan btusbhci.usbfd btprobe.usbfd
+all: loadkmod btcheck btscan btusbhci.usbfd btprobe.usbfd btaudio.audio BLUETOOTH btaudiotest
 loadkmod: src/loadkmod.c
 	$(CC) $(CFLAGS) -nostartfiles -nostdlib -o $@ $< -lgcc
 btcheck: src/btcheck.c
@@ -18,6 +18,14 @@ btusbhci.usbfd: src/btusbhci.c
 btprobe.usbfd: src/btprobe.c
 	$(CC) $(CFLAGS) -fno-tree-loop-distribute-patterns -fno-strict-aliasing -mcpu=powerpc \
 	    -nostartfiles -nostdlib -o $@ $< -lgcc
+btaudio.audio: src/btaudio.c
+	$(CC) $(CFLAGS) -fno-strict-aliasing -mcpu=powerpc -I$(BT2)/inc_Public -nostartfiles -nostdlib \
+	    -o $@.debug $< -lgcc
+	$(patsubst %gcc,%strip,$(CC)) --strip-debug -o $@ $@.debug
+btaudiotest: src/btaudiotest.c
+	$(CC) -O2 -Wall -o $@ $< -nodefaultlibs -lc -lgcc
+BLUETOOTH: mkmodes.py
+	python3 -I mkmodes.py $@
 clean:
-	rm -f loadkmod btcheck btscan btusbhci.usbfd btprobe.usbfd
+	rm -f loadkmod btcheck btscan btusbhci.usbfd btprobe.usbfd btaudio.audio btaudio.audio.debug BLUETOOTH btaudiotest
 .PHONY: all clean

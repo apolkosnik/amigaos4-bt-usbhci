@@ -11,8 +11,12 @@ the driver switches the built-in Apple Bluetooth module to HCI mode at
 boot, resets it, reads its version and address, and registers it with
 bt2. On the PowerBook, a scan from bt2's Bluetooth prefs completes, and
 pairing with headphones works, including the encrypted link and ACL data
-on a later connection. Audio playback and HID devices have not been tried
-yet.
+on a later connection. On the Mac mini, A2DP playback to a pair of
+headphones works, both with **Play WAV** in Bluetooth2 Prefs and from any
+AHI program through `btaudio.audio` (see below). This needs two bt2 fixes
+that are not in bt2's `main` yet:
+[rolsen74/bt2#3](https://github.com/rolsen74/bt2/pull/3). HID devices have
+not been tried yet.
 
 ## Apple's Bluetooth module
 
@@ -93,6 +97,58 @@ If `bluetooth2.device` is not running yet when the controller attaches, the
 driver waits for it for up to five minutes. This covers the usual case
 where `S:User-Startup` loads bt2 after the USB stack has started.
 
+## Bluetooth audio for AHI: btaudio.audio
+
+`btaudio.audio` is an AHI driver that plays to the Bluetooth headphones or
+speaker chosen with **Use for system audio** in Bluetooth2 Prefs. It does
+the job that `usb2audio.device` and its AHI driver do on the USB2 stack, for
+systems that run this transport instead. Playback only, 16-bit stereo at
+44.1 or 48 kHz.
+
+When an AHI program starts playing, a worker process reads the saved output
+(adapter and peer) and asks bt2 to stream to it, through the `audio-route`
+interface of `bluetooth2.device`. Once A2DP is set up, bt2 pulls audio as
+fast as it sends the SBC stream. The driver mixes that much with AHI's
+mixer each time, so bt2's pacing is also AHI's timing.
+
+If the stream cannot run, the driver keeps AHI's clock going in silence and
+tries to connect again every 10 seconds. This happens when no output is
+saved, when the peer is off or out of range, and when the adapter is busy.
+Programs that play through AHI never wait for the headphones.
+
+### Install
+
+1. Copy `btaudio.audio` to `DEVS:AHI/`.
+2. Copy `BLUETOOTH` to `DEVS:AudioModes/`.
+3. Restart, or run `AddAudioModes DEVS:AudioModes/BLUETOOTH`.
+4. Pair the headphones in Bluetooth2 Prefs. Select them, and click
+   **Use for system audio**.
+5. In AHI Prefs, set **Music unit** and/or **Unit 0** to
+   "Bluetooth:16 bit stereo++".
+   - Programs that ask AHI for its default mode use the Music unit.
+   - Most players that go through `ahi.device` use Unit 0.
+
+The driver logs to `RAM:btaudio.log`.
+
+### Limits
+
+- **Connection delay.** Each playback first waits two to three seconds
+  while bt2 connects and sets up A2DP. Sounds shorter than that are cut
+  off, such as AHI Prefs' **Play a test sound** and system beeps.
+  Programs that stream audio are delayed instead.
+- **Slow stop while connecting.** Stopping playback while bt2 is still
+  connecting can take a few seconds.
+- **No volume control.** The driver has no volume control of its own, so
+  AHI Prefs shows the volume as "Muted". The sound is not muted.
+- **Upgrading needs a restart.** A copy that is already loaded stays in
+  memory, even after `avail flush`. Restart after installing a new
+  version.
+
+`btaudiotest SECONDS/K/N,FREQ/K/N,MODE/K` plays a tone through an AHI
+audio mode chosen by its ID, without changing the AHI preferences. By
+default it plays 440 Hz for 5 seconds in `00F50001`, the Bluetooth mode.
+`MODE=0` uses AHI's default mode, which is the Music unit's.
+
 ## Tools
 
 - **`loadkmod FILE/A,COLDONLY/S,DRY/S`** loads a Kickstart module such as
@@ -117,7 +173,8 @@ checkout provides the public headers in `inc_Public`.
 
     make CC=ppc-amigaos-gcc BT2=../bt2
 
-`make DEBUG=1` also logs every request that fails.
+`make DEBUG=1` also logs every request that fails. The AHI mode file
+`BLUETOOTH` is written by `mkmodes.py` (Python 3).
 
 ## License
 
