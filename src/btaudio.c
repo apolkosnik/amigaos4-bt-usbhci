@@ -29,16 +29,19 @@
  * fails, the buffer is emptied, and the worker tries again every RETRY_S
  * seconds.
  *
- * Output volume, in two stages. Each program's sound is scaled by its own
- * AHI output volume before mixing: AHI passes a unit's volume (AHI Prefs)
- * when a program opens that unit, so units with different volumes play
- * side by side, as on a sound card. On top comes a master volume for the
- * whole stream. Headphones with AVRCP absolute volume keep it and apply
- * it themselves; they report each change (bt2's SetVolumeHandler,
- * audio-route version 2), and nothing more is scaled here. With other
- * sinks the driver scales the stream itself, by the volume and mute
- * buttons the sink sends as AVRCP commands (SetButtonHandler), in 3 dB
- * steps.
+ * Output volume: one for the device. It is the output volume in AHI
+ * Prefs of the unit set to the Bluetooth mode: the Music unit if it is,
+ * else the first numbered unit that is. AHI hands a driver a unit's volume
+ * only when a program opens the unit, and not at all when Use is clicked,
+ * so the clock task watches ENV:Sys/ahi.prefs itself and takes each new
+ * setting at once; the volumes AHI passes on opening are ignored.
+ * Headphones with AVRCP absolute volume keep the volume and apply it
+ * themselves: they report each change (bt2's SetVolumeHandler,
+ * audio-route version 2), which becomes the device volume, and they are
+ * sent the device volume when they connect and when AHI Prefs changes it
+ * (SetSinkVolume). With other sinks the driver scales the stream itself,
+ * and their volume and mute buttons, sent as AVRCP commands
+ * (SetButtonHandler), change it in 3 dB steps.
  */
 #include <stdarg.h>
 #include <stdint.h>
@@ -46,6 +49,7 @@
 #include <exec/resident.h>
 #include <dos/dos.h>
 #include <dos/dostags.h>
+#include <dos/notify.h>
 #include <utility/hooks.h>
 #include <devices/ahi.h>
 #include <libraries/ahi_sub.h>
@@ -58,8 +62,8 @@
 #include <interfaces/bluetooth2control.h>
 
 #define VERSION   6
-#define REVISION  6
-#define VSTRING   "btaudio.audio 6.6 (19.12.2026)\r\n"
+#define REVISION  7
+#define VSTRING   "btaudio.audio 6.7 (19.12.2026)\r\n"
 
 #ifndef LOGFILE
 #define LOGFILE "RAM:btaudio.log"
@@ -93,7 +97,6 @@ struct bta {
     uint32 mix_pos;             /* first of them, in frames */
     uint32 rate;
     uint32 frames, underruns;
-    volatile uint32 volume;     /* its AHI output volume, 0x10000 = 0 dB */
 };
 
 /* the one stream, shared by everything that plays */
@@ -118,12 +121,13 @@ static struct {
     uint32 ring_size, ring_head, ring_len;  /* in frames */
     struct Process *clock;
     int clock_quit;
-    volatile uint32 gain;       /* master volume, 0x10000 = 0 dB */
+    volatile uint32 gain;       /* the device volume, 0x10000 = 0 dB */
     volatile int muted;
     volatile int absolute;      /* the sink reports and applies the volume */
-    /* AHI's volume calls, logged later on the controller task */
-    struct { uint32 volume; struct bta *b; } notes[8];
-    volatile uint32 note_head, note_tail;
+    struct Bluetooth2AudioIFace *audio2;   /* while a stream runs, under lock */
+    int32 sink_request;         /* a volume for the headphones, 0-127, or -1 */
+    uint32 prefs_volume;        /* the last one read from AHI's prefs */
+    int prefs_set;
 } g;
 
 /* volume steps for the buttons: 0 dB down to -60 dB, 3 dB apart */
@@ -253,13 +257,8 @@ static void mix_all(int16 *out, uint32 n)
             continue;
         }
         mix(b, g.scratch, n);
-        gain = b->volume;
-        if (gain == 0x10000)
-            for (j = 0; j < 2 * n; j++)
-                g.sum[j] += g.scratch[j];
-        else
-            for (j = 0; j < 2 * n; j++)
-                g.sum[j] += (g.scratch[j] * (int32)gain) >> 16;
+        for (j = 0; j < 2 * n; j++)
+            g.sum[j] += g.scratch[j];
     }
     gain = g.muted ? 0 : g.absolute ? 0x10000 : g.gain;
     for (j = 0; j < 2 * n; j++) {
@@ -339,11 +338,11 @@ static int32_t read_pcm(void *context, uint8_t *data, uint32_t length)
 
     IExec->ObtainSemaphore(&g.lock);
     g.streaming = 1;
-    /* what AHI's volume control asked for; it may not log or lock itself */
-    while (g.note_tail != g.note_head) {
-        uint32 i = g.note_tail % 8;
-        logf("AHI output volume %08lx for program %08lx\n", g.notes[i].volume, (uint32)g.notes[i].b);
-        g.note_tail++;
+    if (g.sink_request >= 0 && g.audio2) {
+        int32 v = g.sink_request;
+        g.sink_request = -1;
+        g.audio2->SetSinkVolume(v);
+        logf("headphones asked for volume %ld/127\n", v);
     }
     if (g.count && !any_at(g.rate)) {
         g.restart = 1;          /* everyone left plays at another rate */
@@ -404,14 +403,99 @@ static uint32 ticks_now(void)
     return ((uint32)ds.ds_Days * 1440 + ds.ds_Minute) * 50 * 60 + ds.ds_Tick;
 }
 
-/* While no stream runs, run AHI in real time into the buffer. */
+#define AHI_PREFS "ENV:Sys/ahi.prefs"
+
+static int same4(const uint8 *p, const char *id)
+{
+    return p[0] == id[0] && p[1] == id[1] && p[2] == id[2] && p[3] == id[3];
+}
+
+static uint32 be32(const uint8 *p)
+{
+    return (uint32)p[0] << 24 | (uint32)p[1] << 16 | (uint32)p[2] << 8 | p[3];
+}
+
+/* The output volume in AHI's prefs of the unit in the Bluetooth mode
+   (mode IDs 0x00F5xxxx): the Music unit's if it is, else the first
+   numbered unit's. -1 if none is, or the prefs can't be read. */
+static int32 prefs_volume(void)
+{
+    static uint8 buf[2048];
+    int32 len, music = -1, numbered = -1;
+    uint32 i, size;
+    BPTR fh = IDOS->Open(AHI_PREFS, MODE_OLDFILE);
+
+    if (!fh)
+        return -1;
+    len = IDOS->Read(fh, buf, sizeof(buf));
+    IDOS->Close(fh);
+    if (len < 12 || !same4(buf, "FORM") || !same4(buf + 8, "PREF"))
+        return -1;
+    for (i = 12; i + 8 <= (uint32)len; i += 8 + size + (size & 1)) {
+        size = be32(buf + i + 4);
+        if (i + 8 + size > (uint32)len)
+            break;
+        /* AHIU: unit, pad, channels (16 bits), audio mode, frequency,
+           monitor volume, input gain, output volume, ... */
+        if (!same4(buf + i, "AHIU") || size < 24)
+            continue;
+        if (be32(buf + i + 12) >> 16 != 0x00F5)
+            continue;
+        if (buf[i + 8] == 0xff)
+            music = (int32)be32(buf + i + 28);
+        else if (numbered < 0)
+            numbered = (int32)be32(buf + i + 28);
+    }
+    i = (uint32)(music >= 0 ? music : numbered);
+    if (music < 0 && numbered < 0)
+        return -1;
+    return i > 0x10000 ? 0x10000 : (int32)i;
+}
+
+/* Take the device volume from AHI's prefs, if it changed there. */
+static void read_prefs(void)
+{
+    int32 v = prefs_volume();
+
+    if (v < 0)
+        return;
+    IExec->ObtainSemaphore(&g.lock);
+    if (!g.prefs_set || (uint32)v != g.prefs_volume) {
+        g.prefs_volume = v;
+        g.prefs_set = 1;
+        g.gain = v;
+        g.muted = 0;
+        if (g.absolute)
+            g.sink_request = ((uint32)v * 127 + 0x8000) >> 16;
+        logf("AHI Prefs output volume %08lx\n", (uint32)v);
+    }
+    IExec->ReleaseSemaphore(&g.lock);
+}
+
+/* While no stream runs, run AHI in real time into the buffer. All the
+   while, watch AHI's prefs for the volume. */
 static void clock_task(void)
 {
     uint32 last = ticks_now(), now, dt, acc = 0, n, k;
     struct Task *worker;
+    struct NotifyRequest nr;
+    int8 sig = IExec->AllocSignal(-1);
+    int notify = 0;
+
+    memset(&nr, 0, sizeof(nr));
+    if (sig >= 0) {
+        nr.nr_Name = AHI_PREFS;
+        nr.nr_Flags = NRF_SEND_SIGNAL;
+        nr.nr_stuff.nr_Signal.nr_Task = IExec->FindTask(NULL);
+        nr.nr_stuff.nr_Signal.nr_SignalNum = sig;
+        notify = IDOS->StartNotify(&nr) != 0;
+    }
+    read_prefs();
 
     for (;;) {
         IDOS->Delay(1);
+        if (notify && (IExec->SetSignal(0, 1UL << sig) & (1UL << sig)))
+            read_prefs();
         now = ticks_now();
         dt = now - last;
         last = now;
@@ -435,6 +519,12 @@ static void clock_task(void)
         }
         IExec->ReleaseSemaphore(&g.lock);
     }
+    IExec->ReleaseSemaphore(&g.lock);
+    if (notify)
+        IDOS->EndNotify(&nr);
+    if (sig >= 0)
+        IExec->FreeSignal(sig);
+    IExec->ObtainSemaphore(&g.lock);
     worker = (struct Task *)g.worker;
     IExec->Forbid();
     g.clock = NULL;
@@ -509,9 +599,17 @@ static int32_t button(void *context, uint8_t operation, int32_t pressed)
 /* The sink's own volume, 0 to 127, on the controller task. */
 static void sink_volume(void *context, uint32_t volume)
 {
-    if (!g.absolute)
+    if (!g.absolute) {
+        uint32 want = (g.gain * 127 + 0x8000) >> 16;
+
         logf("headphones keep the volume (absolute volume)\n");
-    g.absolute = 1;
+        g.absolute = 1;
+        logf("headphones volume %lu/127\n", volume);
+        if (want != volume)
+            g.sink_request = want;  /* they start at the device volume */
+        return;
+    }
+    g.gain = (volume * 0x10000 + 63) / 127;
     logf("headphones volume %lu/127\n", volume);
 }
 
@@ -571,9 +669,16 @@ static int play_once(uint32 rate)
         if (audio2) {
             audio2->SetButtonHandler(button, NULL);
             audio2->SetVolumeHandler(sink_volume, NULL);
+            IExec->ObtainSemaphore(&g.lock);
+            g.audio2 = audio2;
+            g.sink_request = -1;
+            IExec->ReleaseSemaphore(&g.lock);
         }
         result = audio->PlayController(out.Local, &g.route, &error);
         if (audio2) {
+            IExec->ObtainSemaphore(&g.lock);
+            g.audio2 = NULL;
+            IExec->ReleaseSemaphore(&g.lock);
             audio2->SetVolumeHandler(NULL, NULL);
             audio2->SetButtonHandler(NULL, NULL);
         }
@@ -703,7 +808,6 @@ static ULONG _AllocAudio(struct AHIsubIFace *Self, struct TagItem *tags, struct 
     if (!b)
         return AHISF_ERROR;
     b->ac = ac;
-    b->volume = 0x10000;
     ac->ahiac_MixFreq = rate_of(rate_index(ac->ahiac_MixFreq));
     b->rate = ac->ahiac_MixFreq;
     return AHISF_MIXING | AHISF_TIMING | AHISF_KNOWSTEREO;
@@ -882,24 +986,12 @@ static LONG _HardwareControl(struct AHIsubIFace *Self, ULONG attr, LONG arg, str
     switch (attr) {
     case AHIC_OutputVolume: {
         /* AHI may call this where nothing may wait: only store values */
-        struct bta *b = ac ? ac->ahiac_DriverData : NULL;
-        uint32 volume = arg < 0 ? 0 : arg > 0x10000 ? 0x10000 : (uint32)arg;
-
-        if (!b)
-            return FALSE;
-        b->volume = volume;
-        if (g.note_head - g.note_tail < 8) {
-            uint32 i = g.note_head % 8;
-            g.notes[i].volume = volume;
-            g.notes[i].b = b;
-            g.note_head++;
-        }
+        /* a unit's volume as a program opens it: the device volume comes
+           from AHI's prefs instead (the clock task) */
         return TRUE;
     }
-    case AHIC_OutputVolume_Query: {
-        struct bta *b = ac ? ac->ahiac_DriverData : NULL;
-        return b ? (LONG)b->volume : 0x10000;
-    }
+    case AHIC_OutputVolume_Query:
+        return g.muted ? 0 : (LONG)g.gain;
     }
     return FALSE;
 }
@@ -984,6 +1076,7 @@ static struct Library *libInit(struct Library *lb, APTR seglist, struct Interfac
     IExec->InitSemaphore(&g.lock);
     g.base = (struct Library *)base;
     g.gain = 0x10000;
+    g.sink_request = -1;
 
     UtilityBase = IExec->OpenLibrary("utility.library", 50);
     if (UtilityBase)

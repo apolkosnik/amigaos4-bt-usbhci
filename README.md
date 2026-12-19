@@ -151,10 +151,6 @@ The driver logs to `RAM:btaudio.log`.
   control, and AHI Prefs saved its volume as "Muted". From 6.4 the driver
   honours that setting, so set the volume of the units that use the
   Bluetooth mode again (0 dB is full volume), or there is no sound.
-- **AHI Prefs volume changes take effect for programs opened after
-  them.** AHI passes a unit's volume to the driver only when a program
-  opens the unit, so sound that is already playing keeps its volume.
-  **Use** lasts until the next restart; **Save** keeps the setting.
 - **Upgrading needs a restart.** A copy that is already loaded stays in
   memory, even after `avail flush`. Restart after installing a new
   version.
@@ -171,24 +167,30 @@ the buttons.
 
 ### Volume
 
-Volume works in two stages, as with a sound card:
+The Bluetooth output has one volume, for everything that plays through it.
 
-- **Per program, from AHI Prefs.** Each program's sound is scaled by the
-  output volume of the AHI unit it opened before it is mixed with the
-  others. Units with different volumes can play at the same time, each at
-  its own level. A program that opens the Bluetooth mode directly, not
-  through a unit, plays at 0 dB.
-- **Overall, from the headphones.** How this works depends on the headphones:
+- **AHI Prefs sets it.** The output volume that counts is the one of the
+  unit set to the Bluetooth mode: the Music unit if it is, otherwise the
+  first numbered unit that is. The driver watches `ENV:Sys/ahi.prefs`, so
+  clicking **Use** changes the volume of sound that is already playing.
+  A change made while nothing plays is taken when playback next starts.
+  **Use** lasts until the next restart; **Save** keeps the setting.
+  The volumes of other units are ignored.
+- **The headphones' buttons set it too.** How depends on the headphones:
   - Most headphones keep the volume themselves and support AVRCP absolute
-    volume. Their buttons set the volume of everything, and the driver
-    doesn't scale the stream further. It logs each change the headphones
-    report.
+    volume. When they connect, and each time AHI Prefs changes the volume,
+    the driver asks them to go to it. Their own buttons change the same
+    volume, and the driver doesn't scale the sound. A change made with the
+    buttons holds until AHI Prefs' volume changes again.
   - Headphones without absolute volume that send their volume and mute
-    buttons as AVRCP commands change the volume of the whole stream in
-    3 dB steps.
-  - Otherwise the headphones' buttons stay with the headphones.
+    buttons as AVRCP commands change the volume in 3 dB steps, and the
+    driver scales the sound.
+  - Otherwise the headphones' buttons stay with the headphones, and the
+    driver scales the sound to AHI Prefs' volume.
 
-  The overall volume needs the same bt2 as the headphone buttons.
+The volume buttons and absolute volume need a bt2 that offers version 2 of
+its `audio-route` interface with AVRCP absolute volume; that bt2 change is
+not published yet.
 
 `btaudiotest SECONDS/K/N,FREQ/K/N,MODE/K` plays a tone through an AHI
 audio mode chosen by its ID, without changing the AHI preferences. By
