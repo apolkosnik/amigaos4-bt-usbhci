@@ -78,7 +78,17 @@ static void VARARGS68K logf(const char *fmt, ...)
 	if (!IUtility)
 		return;
 	va_startlinear(ap, fmt);
-	IUtility->VSNPrintf(line, sizeof(line), fmt, va_getlinearva(ap, APTR));
+	if (BTUSB_DEBUG >= 2 && IDOS) {
+		/* time of day to the tick (20 ms) so waits can be measured */
+		struct DateStamp ds;
+		uint32 n;
+		IDOS->DateStamp(&ds);
+		IUtility->SNPrintf(line, sizeof(line), "%02ld:%02ld:%02ld.%02ld ", ds.ds_Minute / 60,
+		    ds.ds_Minute % 60, ds.ds_Tick / 50, (ds.ds_Tick % 50) * 2);
+		n = IUtility->Strlen(line);
+		IUtility->VSNPrintf(line + n, sizeof(line) - n, fmt, va_getlinearva(ap, APTR));
+	} else
+		IUtility->VSNPrintf(line, sizeof(line), fmt, va_getlinearva(ap, APTR));
 	va_end(ap);
 	IExec->DebugPrintF("btusbhci: %s", line);
 	if (!IDOS || !logsem)
@@ -402,6 +412,22 @@ static int32_t hci_read_event_chunk(void *context, const uint8_t **data, uint32_
 	return 0;
 }
 
+/* DEBUG=2: the first bytes of an ACL packet (handle, length, L2CAP header). */
+static void dump_acl(const char *dir, const uint8 *p, uint32 n)
+{
+	static const char hx[] = "0123456789abcdef";
+	char line[3 * 32 + 1];
+	uint32 i;
+
+	for (i = 0; i < n && i < 32; i++) {
+		line[3 * i] = hx[p[i] >> 4];
+		line[3 * i + 1] = hx[p[i] & 15];
+		line[3 * i + 2] = ' ';
+	}
+	line[3 * i] = 0;
+	LOG("ACL %s %ld: %s\n", dir, n, line);
+}
+
 static int32_t hci_write_acl(void *context, const uint8_t *packet, uint32_t length)
 {
 	struct hci *h = context;
@@ -414,6 +440,8 @@ static int32_t hci_write_acl(void *context, const uint8_t *packet, uint32_t leng
 		return USBERR_BADARGS;
 	for (i = 0; i < length; i++)
 		h->out_buf[i] = packet[i];
+	if (BTUSB_DEBUG >= 2)
+		dump_acl("out", h->out_buf, length);
 	err = xfer(h, h->ep_out, CMD_WRITE, h->out_buf, length, HCI_WRITE_US, &actual);
 	if (!err && actual != length)
 		err = USBERR_BADLENGTH;
@@ -437,6 +465,8 @@ static int32_t hci_read_acl_chunk(void *context, const uint8_t **data, uint32_t 
 	err = read_pending(h, h->io_acl, &h->acl_busy, h->ep_in, h->acl_buf, h->in_max, HCI_POLL_US, &actual);
 	if (err == USBERR_TIMEOUT || (!err && !actual)) {
 		h->n_timeout++;
+		if (BTUSB_DEBUG >= 2)
+			LOG("ACL in: timeout (%s)\n", err ? "nothing yet" : "empty packet");
 		return BT_HCI_TRANSPORT_TIMEOUT;
 	}
 	if (err) {
@@ -447,6 +477,8 @@ static int32_t hci_read_acl_chunk(void *context, const uint8_t **data, uint32_t 
 	h->acl_errs = 0;
 	*length = actual;
 	h->n_aclin++;
+	if (BTUSB_DEBUG >= 2)
+		dump_acl("in", h->acl_buf, actual);
 	return 0;
 }
 

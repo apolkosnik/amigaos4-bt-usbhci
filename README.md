@@ -75,7 +75,9 @@ requests include inquiry, pairing, bonding, SDP, RFCOMM, file sharing, HID
 and audio.
 
 The driver logs to `RAM:btusbhci.log` as well as to the debug output.
-`make DEBUG=1` logs every request and event chunk, and
+`make DEBUG=1` logs every request and event chunk;
+`make DEBUG=2` also stamps each line with the time of day and logs the
+start of every ACL packet in and out, and every ACL read that times out;
 `make LOGFILE=SYS:btusbhci.log` puts the log on disk, where it survives a
 crash or a restart.
 
