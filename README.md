@@ -116,6 +116,13 @@ tries to connect again every 10 seconds. This happens when no output is
 saved, when the peer is off or out of range, and when the adapter is busy.
 Programs that play through AHI never wait for the headphones.
 
+All programs share one stream, and their sound is mixed together. When the
+last one stops, the stream keeps running with silence for 30 seconds, so
+the next sound plays at once, without connecting again. To change the
+time, set `BTAUDIO_LINGER` to a number of seconds, for example
+`SetEnv SAVE BTAUDIO_LINGER 60`. A value of 0 closes the link as soon as
+playback stops. The driver reads the setting each time it connects.
+
 ### Install
 
 1. Copy `btaudio.audio` to `DEVS:AHI/`.
@@ -132,12 +139,10 @@ The driver logs to `RAM:btaudio.log`.
 
 ### Limits
 
-- **Connection delay.** Each playback first waits two to three seconds
-  while bt2 connects and sets up A2DP. Sounds shorter than that are cut
+- **Connection delay.** When the link is closed, playback first waits two
+  to five seconds while bt2 connects and sets up A2DP. Sounds shorter than that are cut
   off, such as AHI Prefs' **Play a test sound** and system beeps.
   Programs that stream audio are delayed instead.
-- **Slow stop while connecting.** Stopping playback while bt2 is still
-  connecting can take a few seconds.
 - **No volume control.** The driver has no volume control of its own, so
   AHI Prefs shows the volume as "Muted". The sound is not muted.
 - **Upgrading needs a restart.** A copy that is already loaded stays in

@@ -6,11 +6,18 @@
  * Bluetooth2 Prefs, through bluetooth2.device (bt2) and its audio-route
  * interface. Playback only.
  *
- * On Start a worker process reads the saved route (local adapter and
- * peer) and asks bt2 to stream to it. bt2 sets up A2DP and then pulls PCM
- * from read_pcm() on the controller's task, at the rate it sends the SBC
- * stream; read_pcm() calls AHI's player and mixer hooks for that much
- * audio, so bt2's pacing is AHI's timing.
+ * One stream to the peer serves every program that plays through the
+ * driver. A worker process reads the saved route (local adapter and peer)
+ * and asks bt2 to stream to it. bt2 sets up A2DP and then pulls PCM from
+ * read_pcm() on the controller's task, at the rate it sends the SBC
+ * stream; read_pcm() runs each playing program's AHI player and mixer
+ * hooks for that much audio and adds the results, so bt2's pacing is
+ * AHI's timing.
+ *
+ * When the last program stops, the stream goes on with silence for the
+ * linger time (LINGER_S seconds, or ENV:BTAUDIO_LINGER), so the next sound
+ * plays at once instead of after a new connection. Stop() never waits for
+ * the link.
  *
  * Until the stream runs, and whenever it cannot (no route saved, peer off
  * or out of range, adapter busy), the worker keeps AHI's clock going by
@@ -36,14 +43,17 @@
 #include <interfaces/bluetooth2control.h>
 
 #define VERSION   6
-#define REVISION  1
-#define VSTRING   "btaudio.audio 6.1 (18.12.2026)\r\n"
+#define REVISION  2
+#define VSTRING   "btaudio.audio 6.2 (18.12.2026)\r\n"
 
 #ifndef LOGFILE
 #define LOGFILE "RAM:btaudio.log"
 #endif
 
 #define RETRY_S     10          /* between attempts to reach the peer */
+#define LINGER_S    30          /* silence kept streaming after the last program stops */
+#define MAX_CLIENTS 4           /* programs playing at once */
+#define CHUNK       512         /* frames mixed per step */
 #define TICK_FRAMES(rate) ((rate) / 50)
 
 struct ExecIFace *IExec;
@@ -56,6 +66,7 @@ struct BTABase {
     BPTR seglist;
 };
 
+/* one program playing: an AHIAudioCtrlDrv between Start and Stop */
 struct bta {
     struct AHIAudioCtrlDrv *ac;
     int16 *mixbuf;
@@ -63,14 +74,26 @@ struct bta {
     uint32 mix_left;            /* mixed frames not yet copied */
     uint32 mix_pos;             /* first of them, in frames */
     uint32 rate;
-    struct Process *worker;
-    struct Task *waiter;        /* the task in Stop() waiting for the worker */
-    volatile int stopping;
-    int streaming;
-    struct Task *mix_task;      /* the task inside mix(), if any */
-    struct BTAudioRoute route;
-    uint32 frames, underruns, sent;
+    uint32 frames, underruns;
 };
+
+/* the one stream, shared by everything that plays */
+static struct {
+    struct SignalSemaphore lock;
+    struct Library *base;
+    struct bta *clients[MAX_CLIENTS];
+    uint32 count;
+    struct Process *worker;
+    uint32 rate;                /* of the stream bt2 runs now */
+    uint32 linger;              /* frames of silence before it ends */
+    uint32 idle;                /* frames of silence sent since the last client left */
+    int streaming;
+    int restart;                /* ended for a client at another rate */
+    uint32 sent;
+    struct BTAudioRoute route;
+    int16 scratch[2 * CHUNK];
+    int32 sum[2 * CHUNK];
+} g;
 
 void *memset(void *d, int c, unsigned long n)
 {
@@ -109,23 +132,23 @@ static void VARARGS68K logf(const char *fmt, ...)
 
 /* ------------------------------------------------------------------ */
 
-/* Mix n frames with AHI's hooks into dst as interleaved stereo, S16LE if
-   le is set (what bt2 takes), else not stored at all. */
-static void mix(struct bta *b, uint8 *dst, uint32 n, int le)
+/* Mix n frames (n <= CHUNK) of one program with AHI's hooks into dst as
+   native interleaved stereo, or into nothing if dst is NULL. Called with
+   g.lock held. */
+static void mix(struct bta *b, int16 *dst, uint32 n)
 {
     struct AHIAudioCtrlDrv *ac = b->ac;
     int stereo = ac->ahiac_BuffType == AHIST_S16S;
     uint32 i, k;
 
     IExec->Forbid();            /* no task runs AHI calls into a half-done mix */
-    b->mix_task = IExec->FindTask(NULL);
     while (n) {
         if (b->mix_left == 0) {
             if (ac->ahiac_PlayerFunc)
                 IUtility->CallHookPkt(ac->ahiac_PlayerFunc, ac, NULL);
             if (!ac->ahiac_MixerFunc || !b->mixbuf || ac->ahiac_BuffSamples == 0 ||
                 ac->ahiac_BuffSamples * (stereo ? 4 : 2) > b->mixbuf_size) {
-                if (le)
+                if (dst)
                     memset(dst, 0, n * 4);
                 b->underruns++;
                 break;
@@ -135,19 +158,15 @@ static void mix(struct bta *b, uint8 *dst, uint32 n, int le)
             b->mix_pos = 0;
         }
         k = n < b->mix_left ? n : b->mix_left;
-        if (le) {
+        if (dst) {
             if (stereo) {
-                const uint16 *src = (const uint16 *)b->mixbuf + 2 * b->mix_pos;
-                for (i = 0; i < 2 * k; i++, dst += 2) {
-                    dst[0] = src[i] & 0xff;
-                    dst[1] = src[i] >> 8;
-                }
+                const int16 *src = b->mixbuf + 2 * b->mix_pos;
+                for (i = 0; i < 2 * k; i++)
+                    *dst++ = src[i];
             } else {
-                const uint16 *src = (const uint16 *)b->mixbuf + b->mix_pos;
-                for (i = 0; i < k; i++, dst += 4) {
-                    dst[0] = dst[2] = src[i] & 0xff;
-                    dst[1] = dst[3] = src[i] >> 8;
-                }
+                const int16 *src = b->mixbuf + b->mix_pos;
+                for (i = 0; i < k; i++, dst += 2)
+                    dst[0] = dst[1] = src[i];
             }
         }
         b->mix_pos += k;
@@ -155,45 +174,122 @@ static void mix(struct bta *b, uint8 *dst, uint32 n, int le)
         b->frames += k;
         n -= k;
     }
-    b->mix_task = NULL;
     IExec->Permit();
 }
 
-/* bt2 pulls the next stretch of audio, on the controller's task. */
+/* Keep the clock of programs at another rate than the stream going:
+   the frames they would have played in n frames of the stream. */
+static void mix_aside(struct bta *b, uint32 n, uint32 rate)
+{
+    uint32 m = (uint32)((uint64)n * b->rate / rate);
+
+    while (m) {
+        uint32 k = m < CHUNK ? m : CHUNK;
+        mix(b, NULL, k);
+        m -= k;
+    }
+}
+
+static int any_at(uint32 rate)
+{
+    uint32 i;
+
+    for (i = 0; i < g.count; i++)
+        if (g.clients[i]->rate == rate)
+            return 1;
+    return 0;
+}
+
+/* bt2 pulls the next stretch of audio, on the controller's task. Returning
+   0 ends the stream. */
 static int32_t read_pcm(void *context, uint8_t *data, uint32_t length)
 {
-    struct bta *b = context;
+    uint32 frames = length / 4, n, i, j;
+    int32 v;
 
-    if (b->stopping)
-        return -1;
-    b->streaming = 1;
-    mix(b, data, length / 4, 1);
-    memset(data + (length & ~3), 0, length & 3);
+    IExec->ObtainSemaphore(&g.lock);
+    g.streaming = 1;
+    if (g.count && !any_at(g.rate)) {
+        g.restart = 1;          /* everyone left plays at another rate */
+        IExec->ReleaseSemaphore(&g.lock);
+        return 0;
+    }
+    if (!g.count) {
+        if (g.idle >= g.linger) {
+            IExec->ReleaseSemaphore(&g.lock);
+            return 0;
+        }
+        g.idle += frames;
+        IExec->ReleaseSemaphore(&g.lock);
+        memset(data, 0, length);
+        return length;
+    }
+    g.idle = 0;
+    while (frames) {
+        n = frames < CHUNK ? frames : CHUNK;
+        memset(g.sum, 0, n * 8);
+        for (i = 0; i < g.count; i++) {
+            struct bta *b = g.clients[i];
+            if (b->rate != g.rate) {
+                mix_aside(b, n, g.rate);
+                continue;
+            }
+            mix(b, g.scratch, n);
+            for (j = 0; j < 2 * n; j++)
+                g.sum[j] += g.scratch[j];
+        }
+        for (j = 0; j < 2 * n; j++, data += 2) {
+            v = g.sum[j];
+            if (v > 32767)
+                v = 32767;
+            else if (v < -32768)
+                v = -32768;
+            data[0] = v & 0xff;
+            data[1] = (v >> 8) & 0xff;
+        }
+        frames -= n;
+    }
+    IExec->ReleaseSemaphore(&g.lock);
+    memset(data, 0, length & 3);
     return length;
 }
 
 static void sent_pcm(void *context, uint32_t frames)
 {
-    ((struct bta *)context)->sent = frames;
+    g.sent = frames;
 }
 
-/* Keep AHI's clock going for about seconds s, mixing into nothing. Returns
-   0 if Stop() came first. */
-static int run_silent(struct bta *b, uint32 s)
+/* With no stream: keep every program's clock going for about s seconds,
+   mixing into nothing. Returns 0 as soon as nobody plays. */
+static int run_silent(uint32 s)
 {
-    uint32 ticks;
+    uint32 ticks, i;
+    int playing = 1;
 
-    for (ticks = 0; ticks < s * 50; ticks++) {
-        if (b->stopping)
-            return 0;
+    for (ticks = 0; ticks < s * 50 && playing; ticks++) {
         IDOS->Delay(1);
-        mix(b, NULL, TICK_FRAMES(b->rate), 0);
+        IExec->ObtainSemaphore(&g.lock);
+        for (i = 0; i < g.count; i++)
+            mix_aside(g.clients[i], TICK_FRAMES(g.clients[i]->rate), g.clients[i]->rate);
+        playing = g.count != 0;
+        IExec->ReleaseSemaphore(&g.lock);
     }
-    return !b->stopping;
+    return playing;
 }
 
-/* One attempt to stream to the saved route. Returns when the stream ends. */
-static void play_once(struct bta *b)
+static uint32 linger_seconds(void)
+{
+    char buf[12];
+    int32 v;
+
+    if (IDOS->GetVar("BTAUDIO_LINGER", buf, sizeof(buf), 0) > 0 && IDOS->StrToLong(buf, &v) > 0 && v >= 0)
+        return (uint32)v;
+    return LINGER_S;
+}
+
+/* One stream to the saved route, at rate. Returns when it ends: 1 if it
+   ran, 0 if it never started. */
+static int play_once(uint32 rate)
 {
     struct MsgPort *port;
     struct IORequest *io = NULL;
@@ -202,6 +298,8 @@ static void play_once(struct bta *b)
     struct BT2AudioOutput out;
     struct BTHCIError error;
     enum BTHCIResult result;
+    uint32 linger = linger_seconds();
+    int ran = 0;
 
     port = IExec->AllocSysObjectTags(ASOT_PORT, TAG_DONE);
     if (port)
@@ -213,7 +311,7 @@ static void play_once(struct bta *b)
             IExec->FreeSysObject(ASOT_IOREQUEST, io);
         if (port)
             IExec->FreeSysObject(ASOT_PORT, port);
-        return;
+        return 0;
     }
     bt = (struct Bluetooth2IFace *)IExec->GetInterface((struct Library *)io->io_Device,
         BLUETOOTH2_INTERFACE, BLUETOOTH2_INTERFACE_VERSION, NULL);
@@ -224,24 +322,30 @@ static void play_once(struct bta *b)
     } else if (bt->control_AudioOutput(&out, FALSE) != BT_HCI_OK || !out.Selected) {
         logf("no output chosen: use \"Use for system audio\" in Bluetooth2 Prefs\n");
     } else {
-        memset(&b->route, 0, sizeof(b->route));
-        memcpy(b->route.PCM.Audio.Address, out.Peer, 6);
-        b->route.PCM.Audio.Rate = b->rate;
-        b->route.PCM.Context = b;
-        b->route.PCM.Read = read_pcm;
-        b->route.Sent = sent_pcm;
+        IExec->ObtainSemaphore(&g.lock);
+        memset(&g.route, 0, sizeof(g.route));
+        memcpy(g.route.PCM.Audio.Address, out.Peer, 6);
+        g.route.PCM.Audio.Rate = rate;
+        g.route.PCM.Read = read_pcm;
+        g.route.Sent = sent_pcm;
+        g.rate = rate;
+        g.linger = linger * rate;
+        g.idle = 0;
+        g.sent = 0;
+        g.streaming = 0;
+        g.restart = 0;
+        IExec->ReleaseSemaphore(&g.lock);
         memset(&error, 0, sizeof(error));
-        b->streaming = 0;
-        logf("connecting to %02lx:%02lx:%02lx:%02lx:%02lx:%02lx\n", (uint32)out.Peer[0], (uint32)out.Peer[1],
-            (uint32)out.Peer[2], (uint32)out.Peer[3], (uint32)out.Peer[4], (uint32)out.Peer[5]);
-        IExec->SetSignal(0, SIGBREAKF_CTRL_C);
-        if (b->stopping)
-            b->route.PCM.Audio.Cancel = 1;
-        result = audio->PlayController(out.Local, &b->route, &error);
+        logf("connecting to %02lx:%02lx:%02lx:%02lx:%02lx:%02lx at %lu Hz, linger %lu s\n",
+            (uint32)out.Peer[0], (uint32)out.Peer[1], (uint32)out.Peer[2], (uint32)out.Peer[3],
+            (uint32)out.Peer[4], (uint32)out.Peer[5], rate, linger);
+        result = audio->PlayController(out.Local, &g.route, &error);
         logf("stream %s: result %ld, HCI %04lx status %02lx, transport %ld, AVDTP %02lx/%02lx, %lu frames sent\n",
-            b->streaming ? "ended" : "did not start", (int32)result, (uint32)error.Opcode, (uint32)error.Status, error.TransportError,
-            (uint32)b->route.PCM.Audio.Signal, (uint32)b->route.PCM.Audio.Status, b->sent);
-        b->streaming = 0;
+            g.restart ? "ended for a new rate" : g.streaming ? "ended" : "did not start",
+            (int32)result, (uint32)error.Opcode, (uint32)error.Status, error.TransportError,
+            (uint32)g.route.PCM.Audio.Signal, (uint32)g.route.PCM.Audio.Status, g.sent);
+        ran = g.streaming;
+        g.streaming = 0;
     }
     if (audio)
         IExec->DropInterface((struct Interface *)audio);
@@ -250,22 +354,32 @@ static void play_once(struct bta *b)
     IExec->CloseDevice(io);
     IExec->FreeSysObject(ASOT_IOREQUEST, io);
     IExec->FreeSysObject(ASOT_PORT, port);
+    return ran;
 }
 
+/* Runs while anybody plays or the stream lingers. It keeps the library
+   open, so its code stays loaded. */
 static void worker(void)
 {
-    struct Process *me = (struct Process *)IExec->FindTask(NULL);
-    struct bta *b = me->pr_Task.tc_UserData;
+    uint32 rate;
 
-    while (!b->stopping) {
-        play_once(b);
-        if (!run_silent(b, RETRY_S))
-            break;
+    for (;;) {
+        IExec->ObtainSemaphore(&g.lock);
+        if (!g.count) {
+            g.worker = NULL;
+            g.base->lib_OpenCnt--;
+            IExec->ReleaseSemaphore(&g.lock);
+            logf("link closed\n");
+            return;
+        }
+        rate = g.clients[0]->rate;
+        IExec->ReleaseSemaphore(&g.lock);
+
+        /* after a stream that ran (lingered out, a new rate, or the peer
+           went away) try again at once; after a failed connect, wait */
+        if (!play_once(rate))
+            run_silent(RETRY_S);
     }
-    IExec->Forbid();
-    b->worker = NULL;
-    if (b->waiter)
-        IExec->Signal(b->waiter, SIGF_SINGLE);
 }
 
 /* ------------------------------------------------------------------ */
@@ -294,29 +408,24 @@ static ULONG _AllocAudio(struct AHIsubIFace *Self, struct TagItem *tags, struct 
     return AHISF_MIXING | AHISF_TIMING | AHISF_KNOWSTEREO;
 }
 
+/* Take a program off the stream. The stream itself lingers. */
 static void stop_play(struct bta *b)
 {
-    /* Called from a hook inside our own mix: the worker cannot finish
-       until this returns, so ask it to stop and do not wait. */
-    if (b->mix_task && b->mix_task == IExec->FindTask(NULL)) {
-        b->stopping = 1;
-        __atomic_store_n(&b->route.PCM.Audio.Cancel, 1, __ATOMIC_RELAXED);
-        return;
+    uint32 i;
+    int found = 0;
+
+    IExec->ObtainSemaphore(&g.lock);
+    for (i = 0; i < g.count; i++) {
+        if (g.clients[i] == b)
+            found = 1;
+        if (found && i + 1 < g.count)
+            g.clients[i] = g.clients[i + 1];
     }
-    if (b->worker) {
-        b->waiter = IExec->FindTask(NULL);
-        IExec->SetSignal(0, SIGF_SINGLE);
-        IExec->Forbid();
-        b->stopping = 1;
-        __atomic_store_n(&b->route.PCM.Audio.Cancel, 1, __ATOMIC_RELAXED);
-        if (b->worker) {
-            IExec->Signal(&b->worker->pr_Task, SIGBREAKF_CTRL_C);
-            IExec->Wait(SIGF_SINGLE);
-        }
-        IExec->Permit();
-        b->waiter = NULL;
-        logf("stopped: %lu frames mixed, %lu without mixer\n", b->frames, b->underruns);
-    }
+    if (found)
+        g.count--;
+    IExec->ReleaseSemaphore(&g.lock);
+    if (found)
+        logf("stop: %lu frames mixed, %lu without mixer; %lu still playing\n", b->frames, b->underruns, g.count);
     if (b->mixbuf)
         IExec->FreeVec(b->mixbuf);
     b->mixbuf = NULL;
@@ -346,6 +455,8 @@ static void _Enable(struct AHIsubIFace *Self, struct AHIAudioCtrlDrv *ac)
 static ULONG _Start(struct AHIsubIFace *Self, ULONG flags, struct AHIAudioCtrlDrv *ac)
 {
     struct bta *b = ac->ahiac_DriverData;
+    ULONG rc = AHIE_OK;
+    const char *link;
 
     if (!b)
         return AHIE_NOMEM;
@@ -358,23 +469,38 @@ static ULONG _Start(struct AHIsubIFace *Self, ULONG flags, struct AHIAudioCtrlDr
     if (!b->mixbuf)
         return AHIE_NOMEM;
     b->mix_left = b->mix_pos = 0;
-    b->frames = b->underruns = b->sent = 0;
-    b->stopping = 0;
-    b->worker = IDOS->CreateNewProcTags(
-        NP_Entry, (APTR)worker,
-        NP_Name, "btaudio.audio",
-        NP_Priority, 21,
-        NP_UserData, b,
-        NP_Child, FALSE,
-        NP_Input, ZERO,
-        NP_Output, ZERO,
-        NP_CloseInput, FALSE,
-        NP_CloseOutput, FALSE,
-        TAG_DONE);
-    if (!b->worker)
-        return AHIE_NOMEM;
-    logf("start: %ld Hz, buffer %ld samples (%ld bytes, type %lx)\n",
-         b->rate, ac->ahiac_BuffSamples, ac->ahiac_BuffSize, ac->ahiac_BuffType);
+    b->frames = b->underruns = 0;
+
+    IExec->ObtainSemaphore(&g.lock);
+    if (g.count >= MAX_CLIENTS) {
+        rc = AHIE_UNKNOWN;
+    } else {
+        g.clients[g.count++] = b;
+        if (!g.worker) {
+            g.base->lib_OpenCnt++;
+            g.worker = IDOS->CreateNewProcTags(
+                NP_Entry, (APTR)worker,
+                NP_Name, "btaudio.audio",
+                NP_Priority, 21,
+                NP_Child, FALSE,
+                NP_Input, ZERO,
+                NP_Output, ZERO,
+                NP_CloseInput, FALSE,
+                NP_CloseOutput, FALSE,
+                TAG_DONE);
+            if (!g.worker) {
+                g.base->lib_OpenCnt--;
+                g.count--;
+                rc = AHIE_NOMEM;
+            }
+        }
+    }
+    link = g.streaming ? "streaming" : "connecting";
+    IExec->ReleaseSemaphore(&g.lock);
+    if (rc != AHIE_OK)
+        return rc;
+    logf("start: %ld Hz, buffer %ld samples (%ld bytes, type %lx); link %s\n",
+         b->rate, ac->ahiac_BuffSamples, ac->ahiac_BuffSize, ac->ahiac_BuffType, link);
     return AHIE_OK;
 }
 
@@ -532,6 +658,8 @@ static struct Library *libInit(struct Library *lb, APTR seglist, struct Interfac
     base->lib.lib_Revision = REVISION;
     base->lib.lib_IdString = (STRPTR)VSTRING;
     base->seglist = (BPTR)seglist;
+    IExec->InitSemaphore(&g.lock);
+    g.base = (struct Library *)base;
 
     UtilityBase = IExec->OpenLibrary("utility.library", 50);
     if (UtilityBase)
