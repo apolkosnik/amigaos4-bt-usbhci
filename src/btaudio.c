@@ -28,6 +28,16 @@
  * the delay goes back to nothing at the next pause. If the connection
  * fails, the buffer is emptied, and the worker tries again every RETRY_S
  * seconds.
+ *
+ * Output volume. Headphones with AVRCP absolute volume keep the volume
+ * and apply it themselves: while bt2 streams, they report each change
+ * (bt2's SetVolumeHandler, audio-route version 2), and AHI's output volume
+ * follows it, unscaled here. When AHI's own setting changes (AHI Prefs),
+ * the new value goes to the headphones (SetSinkVolume); the same value
+ * again, as AHI sends when a program opens a unit, does not.
+ * With other sinks the driver scales the sound itself: AHI sets the
+ * volume, and so do volume and mute buttons the sink sends as AVRCP
+ * commands (SetButtonHandler), in 3 dB steps.
  */
 #include <stdarg.h>
 #include <stdint.h>
@@ -47,8 +57,8 @@
 #include <interfaces/bluetooth2control.h>
 
 #define VERSION   6
-#define REVISION  3
-#define VSTRING   "btaudio.audio 6.3 (18.12.2026)\r\n"
+#define REVISION  4
+#define VSTRING   "btaudio.audio 6.4 (18.12.2026)\r\n"
 
 #ifndef LOGFILE
 #define LOGFILE "RAM:btaudio.log"
@@ -106,7 +116,20 @@ static struct {
     uint32 ring_size, ring_head, ring_len;  /* in frames */
     struct Process *clock;
     int clock_quit;
+    volatile uint32 gain;       /* output volume, 0x10000 = 0 dB */
+    volatile int muted;
+    volatile int absolute;      /* the sink reports and applies the volume */
+    struct Bluetooth2AudioIFace *audio2;   /* while a stream runs, under lock */
+    uint32 ahi_volume;          /* the last volume AHI set */
+    int ahi_set;
 } g;
+
+/* volume steps for the buttons: 0 dB down to -60 dB, 3 dB apart */
+static const uint32 steps[] = {
+    65536, 46396, 32846, 23253, 16462, 11654, 8250, 5841, 4135, 2927, 2072,
+    1467, 1039, 735, 521, 369, 261, 185, 131, 93, 66
+};
+#define STEPS (sizeof(steps) / sizeof(steps[0]))
 
 void *memset(void *d, int c, unsigned long n)
 {
@@ -217,7 +240,7 @@ static int any_at(uint32 rate)
    interleaved stereo at the stream's rate. Called with g.lock held. */
 static void mix_all(int16 *out, uint32 n)
 {
-    uint32 i, j;
+    uint32 i, j, gain;
     int32 v;
 
     memset(g.sum, 0, n * 8);
@@ -231,8 +254,9 @@ static void mix_all(int16 *out, uint32 n)
         for (j = 0; j < 2 * n; j++)
             g.sum[j] += g.scratch[j];
     }
+    gain = g.muted ? 0 : g.absolute ? 0x10000 : g.gain;
     for (j = 0; j < 2 * n; j++) {
-        v = g.sum[j];
+        v = gain == 0x10000 ? g.sum[j] : (int32)(((int64)g.sum[j] * gain) >> 16);
         out[j] = v > 32767 ? 32767 : v < -32768 ? -32768 : v;
     }
 }
@@ -430,6 +454,55 @@ static uint32 linger_seconds(void)
     return LINGER_S;
 }
 
+/* The headphones' AVRCP buttons bt2 does not use itself, on the
+   controller task while the stream runs. */
+#define AVRCP_VOLUME_UP   0x41
+#define AVRCP_VOLUME_DOWN 0x42
+#define AVRCP_MUTE        0x43
+
+static int32_t button(void *context, uint8_t operation, int32_t pressed)
+{
+    uint32 i, gain;
+
+    if (operation != AVRCP_VOLUME_UP && operation != AVRCP_VOLUME_DOWN && operation != AVRCP_MUTE)
+        return 0;
+    if (!pressed)
+        return 1;
+    if (operation == AVRCP_MUTE) {
+        g.muted = !g.muted;
+        logf("button: %s\n", g.muted ? "muted" : "unmuted");
+        return 1;
+    }
+    if (operation == AVRCP_VOLUME_UP && g.muted) {
+        g.muted = 0;            /* the first press only unmutes */
+        logf("button: unmuted\n");
+        return 1;
+    }
+    /* the first step at or below the current volume */
+    gain = g.gain;
+    for (i = 0; i < STEPS - 1 && steps[i] > gain; i++)
+        ;
+    if (operation == AVRCP_VOLUME_UP) {
+        if (i)
+            i--;
+    } else if (steps[i] == gain && i < STEPS - 1) {
+        i++;
+    }
+    g.gain = steps[i];
+    logf("button: volume %s, -%lu dB\n", operation == AVRCP_VOLUME_UP ? "up" : "down", 3 * i);
+    return 1;
+}
+
+/* The sink's own volume, 0 to 127, on the controller task. */
+static void sink_volume(void *context, uint32_t volume)
+{
+    if (!g.absolute)
+        logf("headphones keep the volume (absolute volume)\n");
+    g.absolute = 1;
+    g.gain = (volume * 0x10000 + 63) / 127;
+    logf("headphones volume %lu/127\n", volume);
+}
+
 /* One stream to the saved route, at rate. Returns when it ends: 1 if it
    ran, 0 if it never started. */
 static int play_once(uint32 rate)
@@ -437,7 +510,7 @@ static int play_once(uint32 rate)
     struct MsgPort *port;
     struct IORequest *io = NULL;
     struct Bluetooth2IFace *bt;
-    struct Bluetooth2AudioIFace *audio;
+    struct Bluetooth2AudioIFace *audio, *audio2;
     struct BT2AudioOutput out;
     struct BTHCIError error;
     enum BTHCIResult result;
@@ -460,6 +533,9 @@ static int play_once(uint32 rate)
         BLUETOOTH2_INTERFACE, BLUETOOTH2_INTERFACE_VERSION, NULL);
     audio = (struct Bluetooth2AudioIFace *)IExec->GetInterface((struct Library *)io->io_Device,
         BLUETOOTH2_AUDIO_INTERFACE, BLUETOOTH2_AUDIO_VERSION, NULL);
+    /* version 2 takes the volume buttons; an older bt2 has only 1 */
+    audio2 = (struct Bluetooth2AudioIFace *)IExec->GetInterface((struct Library *)io->io_Device,
+        BLUETOOTH2_AUDIO_INTERFACE, BLUETOOTH2_AUDIO_POLLED_VERSION, NULL);
     if (!bt || !audio) {
         logf("%s has no %s interface\n", BLUETOOTH2_NAME, bt ? "audio-route" : "main");
     } else if (bt->control_AudioOutput(&out, FALSE) != BT_HCI_OK || !out.Selected) {
@@ -480,7 +556,25 @@ static int play_once(uint32 rate)
         logf("connecting to %02lx:%02lx:%02lx:%02lx:%02lx:%02lx at %lu Hz, linger %lu s\n",
             (uint32)out.Peer[0], (uint32)out.Peer[1], (uint32)out.Peer[2], (uint32)out.Peer[3],
             (uint32)out.Peer[4], (uint32)out.Peer[5], rate, linger);
+        if (audio2) {
+            audio2->SetButtonHandler(button, NULL);
+            audio2->SetVolumeHandler(sink_volume, NULL);
+            IExec->ObtainSemaphore(&g.lock);
+            g.audio2 = audio2;
+            IExec->ReleaseSemaphore(&g.lock);
+        }
         result = audio->PlayController(out.Local, &g.route, &error);
+        if (audio2) {
+            IExec->ObtainSemaphore(&g.lock);
+            g.audio2 = NULL;
+            IExec->ReleaseSemaphore(&g.lock);
+            audio2->SetVolumeHandler(NULL, NULL);
+            audio2->SetButtonHandler(NULL, NULL);
+        }
+        if (g.absolute) {
+            g.absolute = 0;     /* scaled here again until a sink reports */
+            g.gain = g.ahi_set ? g.ahi_volume : 0x10000;
+        }
         logf("stream %s: result %ld, HCI %04lx status %02lx, transport %ld, AVDTP %02lx/%02lx, %lu frames sent\n",
             g.restart ? "ended for a new rate" : g.streaming ? "ended" : "did not start",
             (int32)result, (uint32)error.Opcode, (uint32)error.Status, error.TransportError,
@@ -490,6 +584,8 @@ static int play_once(uint32 rate)
         g.streaming = 0;
         IExec->ReleaseSemaphore(&g.lock);
     }
+    if (audio2)
+        IExec->DropInterface((struct Interface *)audio2);
     if (audio)
         IExec->DropInterface((struct Interface *)audio);
     if (bt)
@@ -768,8 +864,8 @@ static LONG _GetAttr(struct AHIsubIFace *Self, ULONG attr, LONG arg, LONG def, s
     case AHIDB_MaxRecordSamples: return 0;
     case AHIDB_MinMonitorVolume:
     case AHIDB_MaxMonitorVolume:
-    case AHIDB_MinOutputVolume:
-    case AHIDB_MaxOutputVolume: return 0;
+    case AHIDB_MinOutputVolume: return 0;
+    case AHIDB_MaxOutputVolume: return 0x10000;
     case AHIDB_Inputs:          return 0;
     case AHIDB_Outputs:         return 1;
     case AHIDB_Output:          return (LONG)"Bluetooth";
@@ -779,6 +875,31 @@ static LONG _GetAttr(struct AHIsubIFace *Self, ULONG attr, LONG arg, LONG def, s
 
 static LONG _HardwareControl(struct AHIsubIFace *Self, ULONG attr, LONG arg, struct AHIAudioCtrlDrv *ac)
 {
+    switch (attr) {
+    case AHIC_OutputVolume: {
+        uint32 volume = arg < 0 ? 0 : arg > 0x10000 ? 0x10000 : (uint32)arg;
+        int changed = !g.ahi_set || volume != g.ahi_volume;
+
+        g.ahi_volume = volume;
+        g.ahi_set = 1;
+        g.muted = 0;
+        if (!g.absolute) {
+            g.gain = volume;
+        } else if (changed) {
+            /* a new setting in AHI: the headphones take it */
+            IExec->ObtainSemaphore(&g.lock);
+            if (g.audio2)
+                g.audio2->SetSinkVolume((volume * 127 + 0x8000) >> 16);
+            IExec->ReleaseSemaphore(&g.lock);
+            g.gain = volume;
+        }
+        logf("AHI output volume %08lx%s\n", volume,
+             g.absolute ? (changed ? ", sent to the headphones" : ", headphones keep theirs") : "");
+        return TRUE;
+    }
+    case AHIC_OutputVolume_Query:
+        return g.muted ? 0 : (LONG)g.gain;
+    }
     return FALSE;
 }
 
@@ -861,6 +982,7 @@ static struct Library *libInit(struct Library *lb, APTR seglist, struct Interfac
     base->seglist = (BPTR)seglist;
     IExec->InitSemaphore(&g.lock);
     g.base = (struct Library *)base;
+    g.gain = 0x10000;
 
     UtilityBase = IExec->OpenLibrary("utility.library", 50);
     if (UtilityBase)

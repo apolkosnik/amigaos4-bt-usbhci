@@ -147,8 +147,10 @@ The driver logs to `RAM:btaudio.log`.
 - **Connection delay.** When the link is closed, sound comes out two to
   five seconds late while bt2 connects and sets up A2DP. Playback stays
   that late until the next pause in the sound.
-- **No volume control.** The driver has no volume control of its own, so
-  AHI Prefs shows the volume as "Muted". The sound is not muted.
+- **Volume in AHI Prefs.** Up to version 6.3 the driver had no volume
+  control, and AHI Prefs saved its volume as "Muted". From 6.4 the driver
+  honours that setting, so set the volume of the units that use the
+  Bluetooth mode again (0 dB is full volume), or there is no sound.
 - **Upgrading needs a restart.** A copy that is already loaded stays in
   memory, even after `avail flush`. Restart after installing a new
   version.
@@ -158,11 +160,25 @@ The driver logs to `RAM:btaudio.log`.
 While audio streams, the headphones' play/pause, stop, next and previous
 buttons reach AmigaOS as the media keys of a multimedia keyboard (rawkeys
 0x73, 0x72, 0x75 and 0x74), so any program that handles those keys reacts
-to them. The volume buttons are left to the headphones. This needs
-`btusbhci.usbfd` 0.8 and a bt2 that offers version 2 of its
-`audio-route` interface, which adds AVRCP; that bt2 change is not
+to them. This needs `btusbhci.usbfd` 0.8 and a bt2 that offers version 2
+of its `audio-route` interface, which adds AVRCP; that bt2 change is not
 published yet. With an older bt2 the driver plays audio as before, without
 the buttons.
+
+### Volume
+
+The driver has an output volume, which AHI Prefs sets. How the headphones'
+volume buttons work with it depends on the headphones:
+
+- Most headphones keep the volume themselves and support AVRCP absolute
+  volume. While audio streams, bt2 asks them to report their volume, and
+  AHI's output volume follows it; the driver then does not scale the sound
+  itself. A new volume set in AHI Prefs goes to the headphones. The same
+  value again, which AHI sends whenever a program opens a unit, does not,
+  so opening a program does not reset the headphones.
+- Headphones without absolute volume that send their volume and mute
+  buttons as AVRCP commands change the driver's volume in 3 dB steps.
+- Otherwise the headphones' buttons stay with the headphones.
 
 `btaudiotest SECONDS/K/N,FREQ/K/N,MODE/K` plays a tone through an AHI
 audio mode chosen by its ID, without changing the AHI preferences. By
