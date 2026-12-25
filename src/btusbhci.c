@@ -39,13 +39,14 @@
 #include <proto/usbsys.h>
 #include <interfaces/bluetooth2.h>
 #include <interfaces/bluetooth2audio.h>
+#include <interfaces/bluetooth2lehid.h>
 
 #define LIBNAME  "btusbhci.usbfd"
 #define VERSION  0
-#define REVISION 8
-#define VSTRING  "btusbhci.usbfd 0.8 (18.12.2026)\r\n"
+#define REVISION 9
+#define VSTRING  "btusbhci.usbfd 0.9 (19.12.2026)\r\n"
 
-static const char __attribute__((used)) vtag[] = "$VER: btusbhci.usbfd 0.8 (18.12.2026)";
+static const char __attribute__((used)) vtag[] = "$VER: btusbhci.usbfd 0.9 (19.12.2026)";
 
 #ifndef BTUSB_DEBUG
 #define BTUSB_DEBUG 0
@@ -105,6 +106,30 @@ static void VARARGS68K logf(const char *fmt, ...)
 	IExec->ReleaseSemaphore(logsem);
 }
 
+/* ENV:Bluetooth2/btusbhci-off names controllers to keep switched off,
+   as VVVV:PPPP (hex) separated by spaces, e.g. "05AC:8204": such a one
+   is reset, which leaves its radio idle (no scans, no links), and let
+   go instead of offered to bt2. */
+static int switched_off(uint32 vid, uint32 pid)
+{
+	char list[128], id[10];
+	int32 n, i, j;
+
+	if (!IDOS || !IUtility)
+		return 0;
+	n = IDOS->GetVar("Bluetooth2/btusbhci-off", list, sizeof(list), GVF_GLOBAL_ONLY);
+	if (n <= 0)
+		return 0;
+	IUtility->SNPrintf(id, sizeof(id), "%04lx:%04lx", vid, pid);
+	for (i = 0; i + 9 <= n; i++) {
+		for (j = 0; j < 9 && IUtility->ToLower(list[i + j]) == IUtility->ToLower(id[j]); j++)
+			;
+		if (j == 9)
+			return 1;
+	}
+	return 0;
+}
+
 struct BtBase {
 	struct Library lib;
 	BPTR seglist;
@@ -125,6 +150,7 @@ struct BtBase {
 /* the transport's own state, the Context of the bt2 transport calls */
 struct hci {
 	struct USBSysIFace *IUSBSys;
+	struct Bluetooth2LEHIDIFace *lehid;	/* Low Energy keyboards and mice, if bt2 has it */
 	struct IORequest *usbreq;	/* the stack's request (control transfers) */
 	struct USBIOReq *io;		/* ACL writes */
 	struct USBIOReq *io_evt, *io_acl;	/* reads, left pending across calls */
@@ -508,6 +534,11 @@ static enum BTHCIResult serve(struct Bluetooth2IFace *bt2, struct Bluetooth2Audi
 
 	if (PROBE_HAS(p, SCO) && p->SCO)
 		return BT_HCI_UNSUPPORTED;	/* not registered for SCO */
+	/* only a bt2 with the "lehid" interface sends this (a longer probe) */
+	if (PROBE_HAS(p, LEHID) && p->LEHID) {
+		struct hci *h = t->HCI.Context;
+		return h->lehid ? h->lehid->Connect(t, p->LEHID, p->Error) : BT_HCI_UNSUPPORTED;
+	}
 	if (PROBE_HAS(p, Share) && p->Share)
 		return bt2->fileshare_Serve(t, p->Share, p->Error);
 	if (PROBE_HAS(p, HID) && p->HID) {
@@ -772,6 +803,9 @@ static void run(struct USBFDStartupMsg *msg, struct USBSysIFace *IUSBSys, uint8 
 		audio = (struct Bluetooth2AudioIFace *)IExec->GetInterface((struct Library *)btreq->io_Device,
 		    BLUETOOTH2_AUDIO_INTERFACE, 1, NULL);
 	LOG("audio-route interface: %s\n", h->audio_polled ? "version 2 (AVRCP buttons)" : audio ? "version 1" : "none");
+	h->lehid = (struct Bluetooth2LEHIDIFace *)IExec->GetInterface((struct Library *)btreq->io_Device,
+	    BLUETOOTH2_LEHID_INTERFACE, BLUETOOTH2_LEHID_VERSION, NULL);
+	LOG("Low Energy HID interface: %s\n", h->lehid ? "yes" : "none");
 
 	t.HCI.Context = h;
 	t.HCI.StartCommand = hci_start_command;
@@ -798,6 +832,11 @@ static void run(struct USBFDStartupMsg *msg, struct USBSysIFace *IUSBSys, uint8 
 	    (uint32)info.Address[0], (uint32)info.Address[1], (uint32)info.Address[2],
 	    (uint32)info.Address[3], (uint32)info.Address[4], (uint32)info.Address[5]);
 
+	if (switched_off(vid, pid)) {
+		LOG("%04lx:%04lx: switched off by ENV:Bluetooth2/btusbhci-off (reset, radio idle)\n", vid, pid);
+		goto out;
+	}
+
 	loc.VendorID = vid;
 	loc.ProductID = pid;
 	loc.EventEndpoint = h->evt_addr;
@@ -820,6 +859,9 @@ static void run(struct USBFDStartupMsg *msg, struct USBSysIFace *IUSBSys, uint8 
 	    "%lu timeouts, %lu errors\n", unit, h->n_cmd, h->n_evt, h->n_aclout, h->n_aclin,
 	    h->n_timeout, h->n_err);
 out:
+	if (h->lehid)
+		IExec->DropInterface((struct Interface *)h->lehid);
+	h->lehid = NULL;
 	if (audio)
 		IExec->DropInterface((struct Interface *)audio);
 	if (bt2)

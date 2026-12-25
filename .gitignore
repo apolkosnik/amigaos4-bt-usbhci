@@ -9,3 +9,5 @@ btaudio.audio
 btaudio.audio.debug
 BLUETOOTH
 btaudiotest
+btle
+btlehid
