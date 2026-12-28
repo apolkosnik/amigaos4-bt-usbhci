@@ -17,6 +17,10 @@
  * and ACL data until the host asks. bluetooth2.device puts the chunks
  * (one USB packet each) back together into HCI packets.
  *
+ * Low Energy keyboard and mouse sessions are the exception: there both IN
+ * endpoints are read all the time, and chunks from the one that is not being
+ * waited for are queued (see take_other()).
+ *
  * Once the controller answers HCI Reset, the driver registers it with
  * bluetooth2.device and serves the stack's requests on its own task until
  * the device goes away.
@@ -43,10 +47,10 @@
 
 #define LIBNAME  "btusbhci.usbfd"
 #define VERSION  0
-#define REVISION 9
-#define VSTRING  "btusbhci.usbfd 0.9 (19.12.2026)\r\n"
+#define REVISION 10
+#define VSTRING  "btusbhci.usbfd 0.10 (28.12.2026)\r\n"
 
-static const char __attribute__((used)) vtag[] = "$VER: btusbhci.usbfd 0.9 (19.12.2026)";
+static const char __attribute__((used)) vtag[] = "$VER: btusbhci.usbfd 0.10 (28.12.2026)";
 
 #ifndef BTUSB_DEBUG
 #define BTUSB_DEBUG 0
@@ -147,6 +151,18 @@ struct BtBase {
 #define PROBE_HAS(p, f) \
 	((p)->Message.mn_Length >= offsetof(struct BTControllerProbe, f) + sizeof((p)->f))
 
+/* Chunks from one IN endpoint, taken while the other one is waited for */
+#define INQ_CHUNKS	32
+#define INQ_BYTES	64
+struct inq {
+	uint32 in, used;
+	struct {
+		uint32 n;
+		uint8 d[INQ_BYTES];
+	} c[INQ_CHUNKS];
+	uint8 out[INQ_BYTES];		/* the chunk handed to bt2 */
+};
+
 /* the transport's own state, the Context of the bt2 transport calls */
 struct hci {
 	struct USBSysIFace *IUSBSys;
@@ -169,6 +185,8 @@ struct hci {
 	uint8 *evt_buf, *acl_buf, *cmd_buf, *out_buf;
 	uint32 n_cmd, n_evt, n_aclout, n_aclin, n_timeout, n_err;
 	uint8 audio_polled;		/* bt2's audio-route has PlayPolled (version 2) */
+	uint8 both;			/* a Low Energy session runs: see take_other() */
+	struct inq *evtq, *aclq;	/* allocated for the first such session */
 };
 
 /* ---- USB transfers ---- */
@@ -256,6 +274,75 @@ static int32 xfer(struct hci *h, struct UsbEndPoint *ep, uint16 cmd, APTR buf, u
 	return err;
 }
 
+/* Queue a read on an IN endpoint, unless one is pending already. */
+static void queue_read(struct USBIOReq *io, uint8 *busy, struct UsbEndPoint *ep, APTR buf, uint32 len)
+{
+	if (*busy)
+		return;
+	io->io_Command = CMD_READ;
+	io->io_EndPoint = ep;
+	io->io_Data = buf;
+	io->io_Length = len;
+	io->io_SetupData = NULL;
+	io->io_SetupLength = 0;
+	io->io_Actual = 0;
+	io->io_TimeOut = 0;
+	io->io_UsbFlags = 0;
+	IExec->SendIO((struct IORequest *)io);
+	*busy = 1;
+}
+
+/* Read what an IN endpoint has into its queue and leave a read pending on
+   it. A failed read is left for the endpoint's own reader. */
+static void take(struct USBIOReq *io, uint8 *busy, struct UsbEndPoint *ep, uint8 *buf, uint32 max, struct inq *q)
+{
+	while (q->used < INQ_CHUNKS && max <= INQ_BYTES) {
+		uint32 i, n;
+
+		queue_read(io, busy, ep, buf, max);
+		if (!IExec->CheckIO((struct IORequest *)io) || io->io_Error)
+			return;
+		IExec->WaitIO((struct IORequest *)io);
+		*busy = 0;
+		n = io->io_Actual;
+		if (!n || n > INQ_BYTES)
+			continue;
+		for (i = 0; i < n; i++)
+			q->c[q->in].d[i] = buf[i];
+		q->c[q->in].n = n;
+		q->in = (q->in + 1) % INQ_CHUNKS;
+		q->used++;
+	}
+}
+
+/* The oldest chunk of a queue: its length, 0 if there is none. */
+static uint32 take_queued(struct inq *q, const uint8 **data)
+{
+	uint32 i, n, k;
+
+	if (!q || !q->used)
+		return 0;
+	k = (q->in + INQ_CHUNKS - q->used) % INQ_CHUNKS;
+	n = q->c[k].n;
+	for (i = 0; i < n; i++)
+		q->out[i] = q->c[k].d[i];
+	q->used--;
+	*data = q->out;
+	return n;
+}
+
+/* A CSR Bluetooth 4.0 dongle (0A12:0001) holds everything back while either
+   an event or ACL data waits to be read, and then loses a Low Energy link.
+   So while such a session waits on one endpoint, the other one is read here
+   and its chunks are kept until bt2 asks for them. */
+static void take_other(struct hci *h, struct USBIOReq *io)
+{
+	if (io == h->io_acl)
+		take(h->io_evt, &h->evt_busy, h->ep_evt, h->evt_buf, h->evt_max, h->evtq);
+	else if (h->ep_in)
+		take(h->io_acl, &h->acl_busy, h->ep_in, h->acl_buf, h->in_max, h->aclq);
+}
+
 /*
  * A read on the event (interrupt) or ACL (bulk) IN endpoint. Aborting an
  * IN transfer can leave the host's data toggle out of step with the
@@ -269,23 +356,14 @@ static int32 read_pending(struct hci *h, struct USBIOReq *io, uint8 *busy, struc
     APTR buf, uint32 len, uint32 us, uint32 *actual)
 {
 	int32 err;
+	int both = us && h->both;
 
 	*actual = 0;
 	if (h->gone)
 		return USBERR_DETACHED;
-	if (!*busy) {
-		io->io_Command = CMD_READ;
-		io->io_EndPoint = ep;
-		io->io_Data = buf;
-		io->io_Length = len;
-		io->io_SetupData = NULL;
-		io->io_SetupLength = 0;
-		io->io_Actual = 0;
-		io->io_TimeOut = 0;
-		io->io_UsbFlags = 0;
-		IExec->SendIO((struct IORequest *)io);
-		*busy = 1;
-	}
+	queue_read(io, busy, ep, buf, len);
+	if (both)
+		take_other(h, io);
 	if (!IExec->CheckIO((struct IORequest *)io)) {
 		if (!us)
 			return USBERR_TIMEOUT;	/* a poll: nothing yet, and no wait */
@@ -301,6 +379,8 @@ static int32 read_pending(struct hci *h, struct USBIOReq *io, uint8 *busy, struc
 			note_poll(h);
 			if (h->gone)
 				break;
+			if (both)
+				take_other(h, io);
 		}
 		if (!IExec->CheckIO((struct IORequest *)h->tr))
 			IExec->AbortIO((struct IORequest *)h->tr);
@@ -413,7 +493,11 @@ static int32_t hci_read_event_chunk(void *context, const uint8_t **data, uint32_
 
 	*data = h->evt_buf;
 	*length = 0;
-	err = read_pending(h, h->io_evt, &h->evt_busy, h->ep_evt, h->evt_buf, h->evt_max, HCI_POLL_US, &actual);
+	actual = take_queued(h->evtq, data);
+	if (actual)
+		err = 0;
+	else
+		err = read_pending(h, h->io_evt, &h->evt_busy, h->ep_evt, h->evt_buf, h->evt_max, HCI_POLL_US, &actual);
 	if (err == USBERR_TIMEOUT || (!err && !actual)) {
 		h->n_timeout++;
 		return BT_HCI_TRANSPORT_TIMEOUT;
@@ -431,8 +515,8 @@ static int32_t hci_read_event_chunk(void *context, const uint8_t **data, uint32_
 		char line[3 * 16 + 1];
 		for (i = 0; i < actual && i < 16; i++) {
 			static const char hx[] = "0123456789abcdef";
-			line[3 * i] = hx[h->evt_buf[i] >> 4];
-			line[3 * i + 1] = hx[h->evt_buf[i] & 15];
+			line[3 * i] = hx[(*data)[i] >> 4];
+			line[3 * i + 1] = hx[(*data)[i] & 15];
 			line[3 * i + 2] = ' ';
 		}
 		line[3 * i] = 0;
@@ -491,7 +575,11 @@ static int32_t read_acl_chunk(struct hci *h, const uint8_t **data, uint32_t *len
 	*length = 0;
 	if (!h->ep_in)
 		return USBERR_NOENDPOINT;
-	err = read_pending(h, h->io_acl, &h->acl_busy, h->ep_in, h->acl_buf, h->in_max, us, &actual);
+	actual = take_queued(h->aclq, data);
+	if (actual)
+		err = 0;
+	else
+		err = read_pending(h, h->io_acl, &h->acl_busy, h->ep_in, h->acl_buf, h->in_max, us, &actual);
 	if (err == USBERR_TIMEOUT || (!err && !actual)) {
 		if (!us)
 			return BT_HCI_TRANSPORT_TIMEOUT;
@@ -509,7 +597,7 @@ static int32_t read_acl_chunk(struct hci *h, const uint8_t **data, uint32_t *len
 	*length = actual;
 	h->n_aclin++;
 	if (BTUSB_DEBUG >= 2)
-		dump_acl("in", h->acl_buf, actual);
+		dump_acl("in", *data, actual);
 	return 0;
 }
 
@@ -537,7 +625,20 @@ static enum BTHCIResult serve(struct Bluetooth2IFace *bt2, struct Bluetooth2Audi
 	/* only a bt2 with the "lehid" interface sends this (a longer probe) */
 	if (PROBE_HAS(p, LEHID) && p->LEHID) {
 		struct hci *h = t->HCI.Context;
-		return h->lehid ? h->lehid->Connect(t, p->LEHID, p->Error) : BT_HCI_UNSUPPORTED;
+		enum BTHCIResult result;
+
+		if (!h->lehid)
+			return BT_HCI_UNSUPPORTED;
+		if (!h->evtq)
+			h->evtq = IExec->AllocVecTags(sizeof(*h->evtq), AVT_ClearWithValue, 0, TAG_DONE);
+		if (!h->aclq)
+			h->aclq = IExec->AllocVecTags(sizeof(*h->aclq), AVT_ClearWithValue, 0, TAG_DONE);
+		if (h->aclq)
+			h->aclq->used = 0;	/* nothing from an earlier link */
+		h->both = h->evtq && h->aclq;
+		result = h->lehid->Connect(t, p->LEHID, p->Error);
+		h->both = 0;
+		return result;
 	}
 	if (PROBE_HAS(p, Share) && p->Share)
 		return bt2->fileshare_Serve(t, p->Share, p->Error);
@@ -894,6 +995,8 @@ out:
 	IExec->FreeVec(h->acl_buf);
 	IExec->FreeVec(h->cmd_buf);
 	IExec->FreeVec(h->out_buf);
+	IExec->FreeVec(h->evtq);
+	IExec->FreeVec(h->aclq);
 	if (h->noteport) {
 		struct Message *m;
 
