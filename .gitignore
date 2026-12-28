@@ -11,3 +11,5 @@ BLUETOOTH
 btaudiotest
 btle
 btlehid
+rtlfwtest
+*_fw.bin

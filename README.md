@@ -66,6 +66,27 @@ connected, and the next one when that goes to sleep.
 Tested with an 8BitDo Retro Keyboard and a Tank Mouse on a Mac mini G4.
 Several devices on one dongle are tested in simulation only.
 
+## Realtek dongles (RTL8761B)
+
+Many Bluetooth 5 dongles have Realtek's RTL8761B or RTL8761BU chip. It
+answers without firmware but finds no devices, and it forgets the firmware
+whenever it loses power. The driver (0.12) loads it when it finds the chip
+without it.
+
+The firmware is Realtek's and is not included here. It is `rtl8761bu_fw.bin`
+from the [linux-firmware](https://gitlab.com/kernel-firmware/linux-firmware/-/tree/main/rtl_bt)
+collection. Copy it to
+
+    DEVS:Firmware/rtl_bt/rtl8761bu_fw.bin
+
+and plug the dongle in. `RAM:btusbhci.log` says whether it was loaded, or
+what was missing. Files in the newer "RTBTCore" format do not work.
+
+The loader is `src/rtlfw.h`, written from the protocol notes of
+[blueboot](https://github.com/sl0wz3r/blueboot) and the layout of the file.
+`make test` runs it against a simulated controller. **Not tested with a real
+dongle yet.**
+
 ## What it does
 
 The driver attaches to Bluetooth HCI interfaces (class E0, subclass 01,

@@ -16,7 +16,7 @@ btle: src/btle.c
 	$(CC) $(CFLAGS) -I$(BT2)/inc_Public -nostartfiles -nostdlib -o $@ $< -lgcc
 btlehid: src/btlehid.c
 	$(CC) $(CFLAGS) -I$(BT2)/inc_Public -nostartfiles -nostdlib -o $@ $< -lgcc
-btusbhci.usbfd: src/btusbhci.c
+btusbhci.usbfd: src/btusbhci.c src/rtlfw.h
 	$(CC) $(CFLAGS) -fno-tree-loop-distribute-patterns -fno-strict-aliasing -mcpu=powerpc \
 	    -DBTUSB_DEBUG=$(DEBUG) -DLOGFILE='"$(LOGFILE)"' -I$(BT2)/inc_Public -nostartfiles -nostdlib -o $@ $< -lgcc
 btprobe.usbfd: src/btprobe.c
@@ -31,5 +31,9 @@ btaudiotest: src/btaudiotest.c
 BLUETOOTH: mkmodes.py
 	python3 -I mkmodes.py $@
 clean:
-	rm -f loadkmod btcheck btscan btle btlehid btusbhci.usbfd btprobe.usbfd btaudio.audio btaudio.audio.debug BLUETOOTH btaudiotest
-.PHONY: all clean
+	rm -f loadkmod btcheck btscan btle btlehid btusbhci.usbfd btprobe.usbfd btaudio.audio btaudio.audio.debug BLUETOOTH btaudiotest rtlfwtest
+# on the build machine; FW=<rtl8761bu_fw.bin> checks a real file too
+test:
+	cc -Wall -Wextra -fsanitize=address,undefined -o rtlfwtest test/rtlfwtest.c
+	./rtlfwtest $(FW)
+.PHONY: all clean test

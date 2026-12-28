@@ -21,6 +21,8 @@
  * endpoints are read all the time, and chunks from the one that is not being
  * waited for are queued (see take_other()).
  *
+ * A Realtek RTL8761B gets its firmware from RTL_FIRMWARE first (rtlfw.h).
+ *
  * Once the controller answers HCI Reset, the driver registers it with
  * bluetooth2.device and serves the stack's requests on its own task until
  * the device goes away.
@@ -44,13 +46,14 @@
 #include <interfaces/bluetooth2.h>
 #include <interfaces/bluetooth2audio.h>
 #include <interfaces/bluetooth2lehid.h>
+#include "rtlfw.h"
 
 #define LIBNAME  "btusbhci.usbfd"
 #define VERSION  0
-#define REVISION 11
-#define VSTRING  "btusbhci.usbfd 0.11 (28.12.2026)\r\n"
+#define REVISION 12
+#define VSTRING  "btusbhci.usbfd 0.12 (28.12.2026)\r\n"
 
-static const char __attribute__((used)) vtag[] = "$VER: btusbhci.usbfd 0.11 (28.12.2026)";
+static const char __attribute__((used)) vtag[] = "$VER: btusbhci.usbfd 0.12 (28.12.2026)";
 
 #ifndef BTUSB_DEBUG
 #define BTUSB_DEBUG 0
@@ -145,6 +148,8 @@ struct BtBase {
 #define BT2_RETRY_S	2
 #define HCI_CMD_MAX	(3 + 255)
 #define ACL_OUT_MAX	(4 + 1021)
+#define RTL_FIRMWARE	"DEVS:Firmware/rtl_bt/rtl8761bu_fw.bin"	/* from the user */
+#define RTL_FILE_MAX	(256 * 1024)
 #define READ_ERR_MAX	3		/* USB read errors in a row passed off as timeouts */
 
 
@@ -504,7 +509,7 @@ static int32_t hci_read_event_chunk(void *context, const uint8_t **data, uint32_
 	if (err == USBERR_TIMEOUT || (!err && !actual)) {
 		h->n_timeout++;
 		if (h->both)
-			LOG("no event (%ld): ACL queue %lu, read %s, error %ld, %lu in %lu out\n", err, h->aclq->used,
+			DBG("no event (%ld): ACL queue %lu, read %s, error %ld, %lu in %lu out\n", err, h->aclq->used,
 			    !h->acl_busy ? "not queued" : IExec->CheckIO((struct IORequest *)h->io_acl) ? "done" : "pending",
 			    (int32)h->io_acl->io_Error, h->n_aclin, h->n_aclout);
 		return BT_HCI_TRANSPORT_TIMEOUT;
@@ -621,6 +626,111 @@ static int32_t hci_poll_acl_chunk(void *context, const uint8_t **data, uint32_t 
 }
 
 /* ---- serving bluetooth2.device ---- */
+
+/* ---- Realtek firmware ---- */
+
+/* rtlfw.h's way to the controller: one command and its Command Complete. */
+static int rtl_run_command(void *context, const uint8_t *cmd, uint32_t len, uint8_t *reply, uint32_t want)
+{
+	struct hci *h = context;
+	uint8 ev[2 + 255];
+	uint32 have = 0, n, i, opcode = cmd[0] | (cmd[1] << 8);
+	int32 err;
+	int tries = 0, events = 0;
+
+	if (hci_start_command(h, cmd, len))
+		return -1;
+	while (events < 8) {
+		const uint8_t *data;
+		uint32_t got;
+
+		err = hci_read_event_chunk(h, &data, &got);
+		if (err == BT_HCI_TRANSPORT_TIMEOUT && !h->gone && ++tries < 3)
+			continue;
+		if (err) {
+			LOG("command %04lx: no answer (%ld)\n", opcode, err);
+			return -1;
+		}
+		for (i = 0; i < got && have < sizeof(ev); i++)
+			ev[have++] = data[i];
+		if (have < 2 || have < 2 + (uint32)ev[1])
+			continue;
+		n = 2 + ev[1];
+		have = 0;	/* an event starts with a new packet */
+		events++;
+		if (ev[0] == 0x0F && n >= 6 && (uint32)(ev[4] | (ev[5] << 8)) == opcode) {
+			LOG("command %04lx refused, status %02lx\n", opcode, (uint32)ev[2]);
+			return -1;
+		}
+		if (ev[0] != 0x0E || n < 5 || (uint32)(ev[3] | (ev[4] << 8)) != opcode)
+			continue;	/* something else's */
+		if (n < 5 + want) {
+			LOG("command %04lx: answer too short (%ld), status %02lx\n", opcode, n, n > 5 ? (uint32)ev[5] : 0);
+			return -1;
+		}
+		for (i = 0; i < want; i++)
+			reply[i] = ev[5 + i];
+		return 0;
+	}
+	return -1;
+}
+
+/* Load RTL_FIRMWARE into an RTL8761B that runs from its ROM. Returns 1 if
+   it was loaded (the controller needs a reset then), 0 if nothing was sent,
+   -1 if the controller is left with part of it. */
+static int rtl_load(struct hci *h)
+{
+	struct rtl_patch patch;
+	enum rtl_result r;
+	uint8 *file = NULL;
+	uint32 rom = 0;
+	uint32_t sent = 0, version = 0;
+	int32 size = 0;
+	int result = 0;
+	BPTR fh;
+
+	fh = IDOS ? IDOS->Open(RTL_FIRMWARE, MODE_OLDFILE) : 0;
+	if (!fh) {
+		LOG("Realtek RTL8761B without firmware, it will find no devices: %s is missing\n", RTL_FIRMWARE);
+		return 0;
+	}
+	/* read up to one byte more than allowed, to notice a longer file */
+	file = IExec->AllocVecTags(RTL_FILE_MAX + 1, AVT_Type, MEMF_PRIVATE, TAG_DONE);
+	if (file)
+		size = IDOS->Read(fh, file, RTL_FILE_MAX + 1);
+	IDOS->Close(fh);
+	if (!file || size <= 0 || size > RTL_FILE_MAX) {
+		LOG("%s: can't read it (%ld)\n", RTL_FIRMWARE, size);
+		goto done;
+	}
+	if (rtl_rom_version(rtl_run_command, h, &version) != RTL_OK) {
+		LOG("Realtek: can't read the ROM version\n");
+		goto done;
+	}
+	rom = version;
+	r = rtl_find_patch(file, size, rom, &patch);
+	if (r != RTL_OK) {
+		LOG("%s: %s (ROM version %ld)\n", RTL_FIRMWARE,
+		    r == RTL_NEW_FORMAT ? "RTBTCore format is not supported" :
+		    r == RTL_OTHER_CHIP ? "not for the RTL8761B" :
+		    r == RTL_NO_PATCH ? "nothing in it for this chip" : "damaged or not Realtek firmware", rom);
+		goto done;
+	}
+	LOG("Realtek ROM version %ld: loading %ld bytes of firmware, version %02lx%02lx%02lx%02lx\n",
+	    rom, (uint32)patch.length, (uint32)patch.version[3], (uint32)patch.version[2],
+	    (uint32)patch.version[1], (uint32)patch.version[0]);
+	r = rtl_download(rtl_run_command, h, &patch, &sent);
+	if (r == RTL_OK) {
+		LOG("firmware loaded\n");
+		result = 1;
+	} else {
+		LOG("firmware refused after %ld bytes: unplug the dongle and plug it in again\n", (uint32)sent);
+		result = -1;
+	}
+done:
+	IExec->FreeVec(file);
+	return result;
+}
 
 static enum BTHCIResult serve(struct Bluetooth2IFace *bt2, struct Bluetooth2AudioIFace *audio,
     const struct BTACLTransport *t, struct BTControllerProbe *p)
@@ -932,6 +1042,30 @@ static void run(struct USBFDStartupMsg *msg, struct USBSysIFace *IUSBSys, uint8 
 		LOG("%04lx:%04lx: no HCI answer (result %ld, opcode %04lx, status %02lx, transport %ld)\n",
 		    vid, pid, (int32)r, (uint32)herr.Opcode, (uint32)herr.Status, herr.TransportError);
 		goto out;
+	}
+	if (info.Manufacturer == RTL_MANUFACTURER && info.LMPSubversion == RTL_ROM_8761B) {
+		int loaded = rtl_load(h);
+
+		if (loaded < 0)
+			goto out;
+		if (loaded) {
+			/* the firmware starts now: give it a second chance to answer */
+			r = bt2->ResetController(&t.HCI, &herr);
+			if (r != BT_HCI_OK) {
+				delay(h, 1);
+				r = bt2->ResetController(&t.HCI, &herr);
+			}
+			if (r == BT_HCI_OK)
+				r = bt2->ReadControllerInfo(&t.HCI, &info, &herr);
+			if (r != BT_HCI_OK) {
+				LOG("no HCI answer with the firmware (result %ld, opcode %04lx, status %02lx, transport %ld)\n",
+				    (int32)r, (uint32)herr.Opcode, (uint32)herr.Status, herr.TransportError);
+				goto out;
+			}
+			LOG("firmware %s: version %04lx%04lx\n",
+			    info.LMPSubversion == RTL_ROM_8761B ? "NOT running" : "running",
+			    (uint32)info.HCIRevision, (uint32)info.LMPSubversion);
+		}
 	}
 	h->hci_ver = info.HCIVersion;
 	LOG("HCI %ld.%ld, LMP %ld, manufacturer %ld, address %02lx:%02lx:%02lx:%02lx:%02lx:%02lx\n",
