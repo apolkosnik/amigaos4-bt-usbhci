@@ -44,6 +44,28 @@ bt2 asks for a connection with packet types 0x330E, which include the
 refuses the command because those bits are reserved there, so for
 controllers older than 2.0 the driver clears them from Create Connection.
 
+
+## Low Energy keyboards and mice
+
+Needs a Bluetooth 4.0 or later dongle and a bt2 with the "lehid" interface
+(branch `le-hid` of the bt2 fork; `ALL` needs its multi-device session).
+
+    btle                                  ; what advertises, with address and type
+    btlehid ADDRESS=aa:bb:cc:dd:ee:ff RANDOM   ; pair once, in pairing mode
+    btlehid ALL                           ; use every paired device
+
+`ALL` connects each paired device whenever it wakes up, and waits for the
+dongle too, so it can run from `S:User-Startup`:
+
+    Run >NIL: C:btlehid ALL
+
+How many devices work at the same time depends on the dongle. A CSR
+0A12:0001 dongle holds one Low Energy link: there, whichever wakes first is
+connected, and the next one when that goes to sleep.
+
+Tested with an 8BitDo Retro Keyboard and a Tank Mouse on a Mac mini G4.
+Several devices on one dongle are tested in simulation only.
+
 ## What it does
 
 The driver attaches to Bluetooth HCI interfaces (class E0, subclass 01,

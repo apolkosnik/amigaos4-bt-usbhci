@@ -3,10 +3,15 @@
  * btlehid - use a Bluetooth Low Energy keyboard or mouse (HID over GATT)
  * through a controller registered with rolsen74's Bluetooth2 stack.
  *   btlehid ADDRESS=<aa:bb:cc:dd:ee:ff> [UNIT=<n>] [RANDOM] [REPAIR] [FORGET] [VERBOSE]
+ *   btlehid ALL [UNIT=<n>] [VERBOSE]
  * Take the address and its type (public or random) from btle. The first
  * time, bt2 pairs and keeps the bond; for a keyboard it shows a passkey to
  * type on it, then Enter. Input goes to the system until the device goes
  * away or Ctrl-C. REPAIR pairs again; FORGET deletes the bond and stops.
+ * ALL uses every paired device at the same time and connects each one
+ * whenever it wakes up, until Ctrl-C; pair them one by one first. It also
+ * waits for the controller, and starts again when that was unplugged, so it
+ * can run from S:User-Startup:  Run >NIL: C:btlehid ALL
  * Needs a bt2 with the "lehid" interface and a Bluetooth 4.0 or later
  * controller.
  */
@@ -18,7 +23,7 @@
 #include <interfaces/bluetooth2.h>
 #include <interfaces/bluetooth2lehid.h>
 
-static const char vers[] __attribute__((used)) = "$VER: btlehid 0.1 (19.12.2026)";
+static const char vers[] __attribute__((used)) = "$VER: btlehid 0.2 (28.12.2026)";
 
 struct ExecIFace *IExec;
 struct DOSIFace *IDOS;
@@ -106,10 +111,11 @@ int32 _start(STRPTR args, int32 len, struct ExecBase *sysbase)
 	struct MsgPort *port = NULL;
 	struct IORequest *io = NULL;
 	struct RDArgs *rda;
-	int32 argv[6] = { 0, 0, 0, 0, 0, 0 };
+	int32 argv[7] = { 0, 0, 0, 0, 0, 0, 0 };
 	int32 rc = RETURN_FAIL;
 	uint8 address[6];
-	uint32 i, random, repair, forget, verbose, seen = 0, shown = 0, cancelled = 0;
+	uint32 i, random, repair, forget, verbose, all, seen = 0, shown = 0, cancelled = 0, connected = 0, retries = 0;
+	enum BTHCIResult last = BT_HCI_OK;
 	const char *phase = NULL;
 	(void)args; (void)len;
 
@@ -123,11 +129,19 @@ int32 _start(STRPTR args, int32 len, struct ExecBase *sysbase)
 	for (i = 0; i < sizeof(s); i++)
 		((volatile uint8 *)&s)[i] = 0;
 
-	if (!(rda = IDOS->ReadArgs("ADDRESS/A,UNIT/K/N,RANDOM/S,REPAIR/S,FORGET/S,VERBOSE/S", argv, NULL))) {
+	if (!(rda = IDOS->ReadArgs("ADDRESS,UNIT/K/N,RANDOM/S,REPAIR/S,FORGET/S,VERBOSE/S,ALL/S", argv, NULL))) {
 		IDOS->PrintFault(IDOS->IoErr(), "btlehid");
 		goto out;
 	}
-	if (!parse_address((const char *)argv[0], address)) {
+	all = argv[6] != 0;
+	for (i = 0; i < 6; i++)
+		address[i] = 0;			/* zeros: every bonded device */
+	if (all ? argv[0] || argv[2] || argv[3] || argv[4] : !argv[0]) {
+		IDOS->Printf("btlehid: give an ADDRESS, or ALL alone\n");
+		IDOS->FreeArgs(rda);
+		goto out;
+	}
+	if (!all && !parse_address((const char *)argv[0], address)) {
 		IDOS->Printf("btlehid: address like 12:34:56:78:9a:bc, as btle lists it\n");
 		IDOS->FreeArgs(rda);
 		goto out;
@@ -169,7 +183,10 @@ int32 _start(STRPTR args, int32 len, struct ExecBase *sysbase)
 	s.in.AddressType = random;
 	s.in.Forget = repair;
 	s.parent = IExec->FindTask(NULL);
+again:
 	IExec->SetSignal(0, SIGBREAKF_CTRL_F);
+	s.done = 0;
+	seen = connected = 0;
 
 	s.worker = (struct Task *)IDOS->CreateNewProcTags(
 	    NP_Entry, worker, NP_Name, "btlehid session", NP_Child, TRUE,
@@ -178,7 +195,12 @@ int32 _start(STRPTR args, int32 len, struct ExecBase *sysbase)
 		IDOS->Printf("btlehid: cannot start the session process\n");
 		goto out;
 	}
-	IDOS->Printf("connecting to %02lx:%02lx:%02lx:%02lx:%02lx:%02lx (%s) on unit %lu; Ctrl-C ends it\n",
+	if (all && retries)
+		;
+	else if (all)
+		IDOS->Printf("connecting all paired devices on unit %lu; Ctrl-C ends it\n", s.unit);
+	else
+	    IDOS->Printf("connecting to %02lx:%02lx:%02lx:%02lx:%02lx:%02lx (%s) on unit %lu; Ctrl-C ends it\n",
 	    (uint32)address[0], (uint32)address[1], (uint32)address[2], (uint32)address[3],
 	    (uint32)address[4], (uint32)address[5], random ? "random" : "public", s.unit);
 
@@ -194,6 +216,12 @@ int32 _start(STRPTR args, int32 len, struct ExecBase *sysbase)
 			IExec->Permit();
 			IDOS->Printf("stopping\n");
 		}
+		if (all && s.in.Input.Monitor.Count != connected) {
+			connected = s.in.Input.Monitor.Count;
+			IDOS->Printf("%lu connected\n", connected);
+		}
+		if (all)
+			phase = s.in.Phase;
 		if (s.in.Phase != phase) {
 			phase = s.in.Phase;
 			IDOS->Printf("%s\n", phase ? phase : "running: use the device");
@@ -212,6 +240,24 @@ int32 _start(STRPTR args, int32 len, struct ExecBase *sysbase)
 			seen = s.in.Reports;
 		}
 		IDOS->Delay(5);
+	}
+
+	if (all && !cancelled && s.result != BT_RFCOMM_CANCELLED && s.result != BT_HCI_NO_SAVED_KEY) {
+		/* no controller yet, or it went away */
+		if (!retries || s.result != last)
+			IDOS->Printf("waiting for the controller (result %lu)\n", (uint32)s.result);
+		last = s.result;
+		retries++;
+		for (i = 0; i < 10; i++) {
+			if (IExec->SetSignal(0, SIGBREAKF_CTRL_C) & SIGBREAKF_CTRL_C) {
+				cancelled = 1;
+				break;
+			}
+			IDOS->Delay(25);
+		}
+		if (!cancelled)
+			goto again;
+		s.result = BT_RFCOMM_CANCELLED;
 	}
 
 	IDOS->Printf("ended: result %lu (HCI %04lx status %02lx, transport %ld)",

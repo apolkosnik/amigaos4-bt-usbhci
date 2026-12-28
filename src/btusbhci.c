@@ -47,10 +47,10 @@
 
 #define LIBNAME  "btusbhci.usbfd"
 #define VERSION  0
-#define REVISION 10
-#define VSTRING  "btusbhci.usbfd 0.10 (28.12.2026)\r\n"
+#define REVISION 11
+#define VSTRING  "btusbhci.usbfd 0.11 (28.12.2026)\r\n"
 
-static const char __attribute__((used)) vtag[] = "$VER: btusbhci.usbfd 0.10 (28.12.2026)";
+static const char __attribute__((used)) vtag[] = "$VER: btusbhci.usbfd 0.11 (28.12.2026)";
 
 #ifndef BTUSB_DEBUG
 #define BTUSB_DEBUG 0
@@ -152,7 +152,7 @@ struct BtBase {
 	((p)->Message.mn_Length >= offsetof(struct BTControllerProbe, f) + sizeof((p)->f))
 
 /* Chunks from one IN endpoint, taken while the other one is waited for */
-#define INQ_CHUNKS	32
+#define INQ_CHUNKS	256		/* about 2 s of a mouse in use */
 #define INQ_BYTES	64
 struct inq {
 	uint32 in, used;
@@ -293,10 +293,12 @@ static void queue_read(struct USBIOReq *io, uint8 *busy, struct UsbEndPoint *ep,
 }
 
 /* Read what an IN endpoint has into its queue and leave a read pending on
-   it. A failed read is left for the endpoint's own reader. */
+   it. A failed read is left for the endpoint's own reader. If bt2 does not
+   take the chunks for so long that the queue is full, the oldest goes: a
+   dongle that is not read any more would stop answering commands too. */
 static void take(struct USBIOReq *io, uint8 *busy, struct UsbEndPoint *ep, uint8 *buf, uint32 max, struct inq *q)
 {
-	while (q->used < INQ_CHUNKS && max <= INQ_BYTES) {
+	while (max <= INQ_BYTES) {
 		uint32 i, n;
 
 		queue_read(io, busy, ep, buf, max);
@@ -311,7 +313,8 @@ static void take(struct USBIOReq *io, uint8 *busy, struct UsbEndPoint *ep, uint8
 			q->c[q->in].d[i] = buf[i];
 		q->c[q->in].n = n;
 		q->in = (q->in + 1) % INQ_CHUNKS;
-		q->used++;
+		if (q->used < INQ_CHUNKS)
+			q->used++;
 	}
 }
 
@@ -500,6 +503,10 @@ static int32_t hci_read_event_chunk(void *context, const uint8_t **data, uint32_
 		err = read_pending(h, h->io_evt, &h->evt_busy, h->ep_evt, h->evt_buf, h->evt_max, HCI_POLL_US, &actual);
 	if (err == USBERR_TIMEOUT || (!err && !actual)) {
 		h->n_timeout++;
+		if (h->both)
+			LOG("no event (%ld): ACL queue %lu, read %s, error %ld, %lu in %lu out\n", err, h->aclq->used,
+			    !h->acl_busy ? "not queued" : IExec->CheckIO((struct IORequest *)h->io_acl) ? "done" : "pending",
+			    (int32)h->io_acl->io_Error, h->n_aclin, h->n_aclout);
 		return BT_HCI_TRANSPORT_TIMEOUT;
 	}
 	if (err) {
